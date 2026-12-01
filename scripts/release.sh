@@ -22,12 +22,20 @@ SUMMARY=${2:-}
 CHANGELOGS=(CHANGELOG.md tar1090/CHANGELOG.md)
 FILES=(tar1090/config.yaml "${CHANGELOGS[@]}")
 
-if [[ ! $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "❌ Version must look like 1.2.3, got: $VERSION"
+cd "$(git rev-parse --show-toplevel)"
+
+# Version parsing and comparison live in one place, used by this script, the
+# CI workflow and the push-time check.
+CHECK_VERSION="$PWD/.github/scripts/check_version.py"
+if [ ! -f "$CHECK_VERSION" ]; then
+    echo "❌ Missing $CHECK_VERSION; run this from a full checkout."
     exit 1
 fi
 
-cd "$(git rev-parse --show-toplevel)"
+if ! python3 "$CHECK_VERSION" --is-semver "$VERSION"; then
+    echo "❌ Version must look like 1.2.3, got: $VERSION"
+    exit 1
+fi
 
 if [ "$(git rev-parse --abbrev-ref HEAD)" != "main" ]; then
     echo "❌ Releases are made from main; check it out first."
@@ -41,6 +49,34 @@ if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
     echo "❌ Tag v$VERSION already exists."
     exit 1
 fi
+
+CURRENT_VERSION=$(sed -n 's/^version: "\([^"]*\)".*/\1/p' tar1090/config.yaml | head -n1)
+if [ -z "$CURRENT_VERSION" ]; then
+    echo "❌ tar1090/config.yaml has no version line."
+    exit 1
+fi
+if ! python3 "$CHECK_VERSION" --is-semver "$CURRENT_VERSION"; then
+    echo "❌ tar1090/config.yaml version $CURRENT_VERSION is not x.y.z."
+    exit 1
+fi
+if ! python3 "$CHECK_VERSION" --semver-gt "$VERSION" "$CURRENT_VERSION"; then
+    echo "❌ Version $VERSION must be newer than config.yaml's $CURRENT_VERSION."
+    exit 1
+fi
+
+NEWEST_TAG=$(python3 "$CHECK_VERSION" --newest-tag)
+if [ -n "$NEWEST_TAG" ] && ! python3 "$CHECK_VERSION" --semver-gt "$VERSION" "$NEWEST_TAG"; then
+    echo "❌ Version $VERSION must be newer than the newest tag v$NEWEST_TAG."
+    exit 1
+fi
+
+for f in "${CHANGELOGS[@]}"; do
+    if grep -Fq "## [$VERSION]" "$f"; then
+        echo "❌ $f already has a '## [$VERSION]' section."
+        exit 1
+    fi
+done
+
 for f in "${CHANGELOGS[@]}"; do
     if ! grep -q '^## \[Unreleased\]' "$f"; then
         echo "❌ $f has no '## [Unreleased]' heading."

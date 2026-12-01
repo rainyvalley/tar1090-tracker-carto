@@ -1,10 +1,13 @@
 """Smoke tests of the Flask routes through the test client."""
 
+import json
+import logging
 import time
 
 import pytest
 
 from conftest import feed_aircraft
+from test_fetch_aircraft_data import FakeSession
 
 import app
 
@@ -99,6 +102,9 @@ def test_trails_fresh_multi_point_only(client):
         app.record_trails(
             [{"hex": "a1b2c3", "lat": 54.01, "lon": -1.01},
              {"hex": "d4e5f6", "lat": 55.0, "lon": -2.0}], 1010)
+        # /api/trails only serves trails of aircraft in the current feed.
+        app.aircraft_data = {"aircraft": [{"hex": "a1b2c3"}, {"hex": "d4e5f6"}],
+                             "now": 1010, "messages": 1}
         app.last_success = time.monotonic()  # fresh, so /api/trails serves them
     body = client.get('/api/trails').get_json()
     assert body['stale'] is False
@@ -108,12 +114,63 @@ def test_trails_fresh_multi_point_only(client):
 
 
 @pytest.mark.usefixtures('reset_state_fixture')
-def test_config_endpoint_reports_module_config(client):
+def test_trails_only_include_aircraft_in_the_current_feed(client):
+    """A departed aircraft's trail is not sent: the map has no marker for it."""
+    with app.data_lock:
+        app.record_trails([{"hex": "abc123", "lat": 54.0, "lon": -1.0}], 1000)
+        app.record_trails([{"hex": "abc123", "lat": 54.1, "lon": -1.1}], 1010)
+        app.record_trails([{"hex": "def456", "lat": 55.0, "lon": -2.0}], 1000)
+        app.record_trails([{"hex": "def456", "lat": 55.1, "lon": -2.1}], 1010)
+        app.aircraft_data = {"aircraft": [{"hex": "ABC123"}], "now": 1010, "messages": 1}
+        app.last_success = time.monotonic()
+    body = client.get('/api/trails').get_json()
+    assert body['stale'] is False
+    assert list(body['trails']) == ['abc123']
+
+
+@pytest.mark.usefixtures('reset_state_fixture')
+def test_trails_are_capped_at_the_total_point_budget(client, monkeypatch):
+    monkeypatch.setattr(app, 'TRAILS_MAX_TOTAL_POINTS', 5)
+    with app.data_lock:
+        for hex_id, seen in (('aaa111', 1000), ('bbb222', 900)):
+            for step in range(4):
+                app.record_trails(
+                    [{"hex": hex_id, "lat": 54.0 + step / 100, "lon": -1.0}],
+                    seen + step * app.TRAIL_MIN_SPACING)
+            app.trails[hex_id]['seen'] = seen  # newest-seen ordering
+        app.aircraft_data = {"aircraft": [{"hex": "aaa111"}, {"hex": "bbb222"}],
+                             "now": 1010, "messages": 1}
+        app.last_success = time.monotonic()
+    body = client.get('/api/trails').get_json()
+    total = sum(len(points) for points in body['trails'].values())
+    assert total <= 5
+    # Newest-seen aircraft is served first with all its points; the remainder
+    # of a partial budget keeps the most recent points of the next aircraft,
+    # not its oldest.
+    assert list(body['trails']) == ['aaa111', 'bbb222']
+    assert len(body['trails']['aaa111']) == 4
+    assert body['trails']['bbb222'] == [[54.03, -1.0]]
+
+
+@pytest.mark.usefixtures('reset_state_fixture')
+def test_config_endpoint_reports_module_config(client, monkeypatch):
+    # Pin the value so an ambient CARTO_API_KEY can't change the expectation.
+    monkeypatch.setattr(app, 'CARTO_API_KEY', 'test-api-key')
     body = client.get('/api/config').get_json()
     assert body['update_interval'] == app.UPDATE_INTERVAL
     assert body['map_provider'] == app.MAP_PROVIDER
     assert body['carto_api_key'] == app.CARTO_API_KEY
-    assert body['carto_api_key'] == 'test-api-key'  # from tests/conftest.py
+    assert body['carto_api_key'] == 'test-api-key'  # pinned above, not the ambient env
+
+
+@pytest.mark.usefixtures('reset_state_fixture')
+def test_config_endpoint_reports_trail_limits(client, monkeypatch):
+    """The UI sizes its trail buffer from /api/config, not a copied constant."""
+    monkeypatch.setattr(app, 'TRAIL_MAX_POINTS', 123)
+    monkeypatch.setattr(app, 'TRAIL_MIN_SPACING', 7)
+    body = client.get('/api/config').get_json()
+    assert body['trail_max_points'] == 123
+    assert body['trail_min_spacing'] == 7
 
 
 @pytest.mark.usefixtures('reset_state_fixture')
@@ -176,3 +233,37 @@ def test_history_limit_invalid_is_400(client, value):
 
 def test_frame_ancestors_not_set_by_default(client):
     assert 'frame-ancestors' not in client.get('/ping').headers['Content-Security-Policy']
+
+
+def test_frame_ancestors_accepts_safe_value():
+    value = "'self' http://homeassistant.local:8123"
+    assert app.sanitize_frame_ancestors(value) == value
+
+
+def test_frame_ancestors_ignores_unsafe_value(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert app.sanitize_frame_ancestors("'self'; script-src *") == ''
+    assert 'Ignoring FRAME_ANCESTORS' in caplog.text
+
+
+def _reject_constant(token):
+    raise ValueError(f'non-finite constant {token} in API response')
+
+
+@pytest.mark.usefixtures('reset_state_fixture')
+def test_non_finite_upstream_never_reaches_api(client, monkeypatch):
+    """A non-finite poll is a failed poll, so every route stays valid JSON."""
+    body = b'{"now": Infinity, "aircraft": [{"hex": "a1b2c3", "lat": 54.0, "lon": -1.0}]}'
+    monkeypatch.setattr(app, '_session', FakeSession(body))
+
+    def stop(_):
+        raise SystemExit
+
+    monkeypatch.setattr(app.time, 'sleep', stop)
+    with pytest.raises(SystemExit):
+        app.update_aircraft_data()
+
+    for route in ('/api/aircraft', '/api/stats', '/api/health'):
+        text = client.get(route).get_data(as_text=True)
+        json.loads(text, parse_constant=_reject_constant)
+    assert app.aircraft_data['aircraft'] == []

@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.8] - 2026-11-30
+
+Hardening, bounded responses and one source of truth for shared settings
+
+### Security
+- **Standalone HTTPS limits.** At most 64 concurrent TLS connections; a client
+  that stalls its handshake can no longer grow the process without bound. A
+  failed TLS start now exits instead of serving the page in clear text.
+- **Bounded history.** `/api/history` keeps at most 8 MB of snapshot JSON in
+  total, dropping the oldest snapshots first.
+
+### Changed
+- **Pinned base images.** `build.yaml` pins each Home Assistant base image by
+  `tag@sha256` digest (refresh with `docker manifest inspect --verbose`).
+  OCI labels now live only in the Dockerfile.
+- **Bounded trails.** `/api/trails` serves only aircraft in the current feed,
+  newest-seen first, and stops at 200000 points per response. The UI keeps the
+  same window, sampling at the add-on's rate and appending points incrementally
+  instead of re-projecting the whole line.
+- **Shared trail settings.** `/api/config` reports `trail_max_points` and
+  `trail_min_spacing`; `script.js` no longer keeps its own copies.
+- **One option reader.** A test now fails when `config.yaml`, `run.sh` and
+  `app.py` disagree on the option set, and the map-centre defaults must agree
+  across the add-on, the standalone script and the browser fallback.
+- **One SemVer implementation.** `release.sh` and CI call
+  `.github/scripts/check_version.py` instead of carrying their own comparison.
+- `check_html_refs.py` parses the page with `html.parser` instead of a regex.
+
+### Fixed
+- **`https://` in `tar1090_host`.** The scheme is honoured and the port
+  defaults to 443 instead of being downgraded to plain HTTP.
+- **CI base image.** The amd64 build reads its base image from `build.yaml`
+  rather than a hardcoded `ghcr.io` value.
+- **CI smoke test.** It asserts the image's flask, requests and waitress
+  versions instead of only checking that they import.
+
 ## [1.3.7] - 2026-11-12
 
 Fix relative TLS paths and private-key permissions

@@ -6,9 +6,13 @@ class AircraftTracker {
         this.aircraftMarkers = new Map();
         this.trailPoints = new Map();
         this.trailLines = new Map();
+        this.trailLastAdd = new Map(); // hex -> ms when the latest point was appended
         this.config = {};
         this.showHistory = false;
-        this.maxTrailPoints = 720;  // matches the add-on's TRAIL_MAX_POINTS
+        // Overridden by /api/config so the client samples at the add-on's
+        // rate; server TRAIL_MAX_POINTS and TRAIL_MIN_SPACING are the defaults.
+        this.maxTrailPoints = 720;
+        this.trailMinSpacingMs = 5000;
         this.lastAircraft = [];
         this.listRows = new Map(); // hex -> { item, html } for the aircraft list
         this.userMovedMap = false;
@@ -43,15 +47,29 @@ class AircraftTracker {
                 show_history: true,
                 auto_center: false,
                 map_provider: 'carto_dark',
-                carto_api_key: ''
+                carto_api_key: '',
+                trail_max_points: 720,
+                trail_min_spacing: 5
             };
         }
+        this.maxTrailPoints = this.trailCapFromConfig(this.config);
+        this.trailMinSpacingMs = this.trailSpacingFromConfig(this.config);
         this.showHistory = this.config.show_history === true;
         // The viewer's own choice from the Trails button wins over the default
         try {
             const saved = localStorage.getItem('tar1090-trails');
             if (saved === 'on' || saved === 'off') this.showHistory = saved === 'on';
         } catch (e) { /* storage unavailable: keep the configured default */ }
+    }
+
+    trailCapFromConfig(config) {
+        const cap = Number(config && config.trail_max_points);
+        return Number.isFinite(cap) && cap >= 2 ? Math.floor(cap) : 720;
+    }
+
+    trailSpacingFromConfig(config) {
+        const spacing = Number(config && config.trail_min_spacing);
+        return Number.isFinite(spacing) && spacing > 0 ? spacing * 1000 : 5000;
     }
 
     initMap() {
@@ -335,6 +353,7 @@ class AircraftTracker {
             const last = points[points.length - 1];
             if (last[0] !== current.lat || last[1] !== current.lng) points.push([current.lat, current.lng]);
             this.trailPoints.set(hex, points.slice(-this.maxTrailPoints));
+            this.trailLastAdd.set(hex, Date.now());
             const old = this.trailLines.get(hex);
             if (old) this.map.removeLayer(old);
             this.trailLines.delete(hex);
@@ -443,7 +462,15 @@ class AircraftTracker {
             marker.rotation = prev + ((((track - prev) % 360) + 540) % 360) - 180;
         }
         const container = marker.getElement()?.querySelector('.aircraft-icon-container');
-        if (container) container.style.setProperty('--rot', `${marker.rotation ?? 0}deg`);
+        if (container) {
+            // Rewriting the property restarts the 0.3 s CSS transition, so
+            // only write it when the value actually changed (also covers a
+            // replaced icon element, whose inline style starts empty).
+            const rotation = `${marker.rotation ?? 0}deg`;
+            if (container.style.getPropertyValue('--rot') !== rotation) {
+                container.style.setProperty('--rot', rotation);
+            }
+        }
     }
 
     updateAircraftMarker(aircraft) {
@@ -521,19 +548,33 @@ class AircraftTracker {
             this.trailPoints.set(hex, points);
         }
 
-        // Only record actual movement
+        // Append only actual movement, sampled at the add-on's rate. A point
+        // per poll would fill the 720-point buffer in 12 minutes instead of
+        // an hour, shortening the trail the README promises.
+        const now = Date.now();
         const last = points[points.length - 1];
         const moved = !last || last[0] !== position[0] || last[1] !== position[1];
-        if (moved) {
+        let appended = false;
+        let overflowed = false;
+        if (moved && (!last || now - (this.trailLastAdd.get(hex) || 0) >= this.trailMinSpacingMs)) {
             points.push(position);
-            if (points.length > this.maxTrailPoints) points.shift();
+            this.trailLastAdd.set(hex, now);
+            appended = true;
+            if (points.length > this.maxTrailPoints) {
+                points.shift();
+                overflowed = true;
+            }
         }
 
-        // Redraw only on change: setLatLngs re-projects every point of the
-        // trail (up to maxTrailPoints), which per aircraft per poll adds up.
+        // Redraw only on change: addLatLng projects just the new point, while
+        // dropping the oldest point needs setLatLngs (which re-projects the
+        // whole trail).
         const line = this.trailLines.get(hex);
         if (line) {
-            if (moved) line.setLatLngs(points);
+            if (appended) {
+                if (overflowed) line.setLatLngs(points);
+                else line.addLatLng(position);
+            }
             if (line.options.color !== color) line.setStyle({ color });
         } else if (points.length > 1) {
             const trail = L.polyline(points, { color, weight: 2, opacity: 0.6 });
@@ -555,20 +596,23 @@ class AircraftTracker {
             this.trailLines.delete(hex);
         }
         this.trailPoints.delete(hex);
+        this.trailLastAdd.delete(hex);
     }
 
     clearTrails() {
         this.trailLines.forEach(line => this.map.removeLayer(line));
         this.trailLines.clear();
         this.trailPoints.clear();
+        this.trailLastAdd.clear();
     }
 
     getAircraftColor(aircraft) {
-        // Color based on altitude
-        const altitude = aircraft.altitude ?? 0;  // on ground counts as 0
+        // Color based on altitude; null means unknown (not ground level)
+        const altitude = aircraft.altitude;
+        if (altitude === null || altitude === undefined) return '#999999';  // Grey - unknown
 
         if (altitude < 5000) return '#ff4444';      // Red - Low altitude
-        if (altitude < 15000) return '#ffaa00';     // Orange - Medium altitude  
+        if (altitude < 15000) return '#ffaa00';     // Orange - Medium altitude
         if (altitude < 25000) return '#00aaff';     // Blue - High altitude
         return '#00ff88';                           // Green - Very high altitude
     }

@@ -3,15 +3,17 @@
 # for its supported (64-bit) architectures. The 32-bit bases are frozen at 3.22
 # upstream: ghcr.io/home-assistant/armhf-base:3.23+ and -armv7-/-i386- do not
 # exist, so those arches stay on the last image Home Assistant built for them.
+#
+# Each base is pinned as tag@sha256 so a rebuild uses exactly the image this
+# repo was tested against, even if the upstream tag moves. Refresh an entry
+# with:
+#   docker manifest inspect --verbose ghcr.io/home-assistant/<arch>-base:<tag>
+# and copy the digest for the matching platform: the linux/<arch> entry of a
+# multi-arch index, or the single-arch manifest's own digest (32-bit bases).
 build_from:
-  aarch64: "ghcr.io/home-assistant/aarch64-base:3.24"
-  amd64: "ghcr.io/home-assistant/amd64-base:3.24"
-  armhf: "ghcr.io/home-assistant/armhf-base:3.22"
-  armv7: "ghcr.io/home-assistant/armv7-base:3.22"
-  i386: "ghcr.io/home-assistant/i386-base:3.22"
-labels:
-  org.opencontainers.image.title: "Tar1090 Aircraft Tracker"
-  org.opencontainers.image.description: "Displays aircraft from tar1090 on an interactive map"
-  org.opencontainers.image.source: "https://github.com/rainyvalley/tar1090-tracker-carto"
-  org.opencontainers.image.licenses: "BSD-2-Clause"
+  aarch64: "ghcr.io/home-assistant/aarch64-base:3.24@sha256:8e3822370cf2603e433940e1e05dab4dd4913175beb5313a20626b13b8fbf1d5"
+  amd64: "ghcr.io/home-assistant/amd64-base:3.24@sha256:3c3c566f47b7e002ca8843891c89facea423cdd08dec4b34881f89f906398d9d"
+  armhf: "ghcr.io/home-assistant/armhf-base:3.22@sha256:027b8d729bf62904919b8fd2cc8a2c1edaa63b9048526fabee407d50472cd4d0"
+  armv7: "ghcr.io/home-assistant/armv7-base:3.22@sha256:ae2b8be31fee7bd01078d5ca51e7c48aa323ccbaca8085420a416e354b101246"
+  i386: "ghcr.io/home-assistant/i386-base:3.22@sha256:6ff095089b49e18e55609369b8d4d6bbf2e1cff4504c763f8a44a2a19ec6cd38"
 args: {}

@@ -96,3 +96,70 @@ def test_note_when_config_equals_newest_tag(repo, capsys):
     run('commit', '-q', '-am', 'docs only')
     assert check_version.push_mode() == 0
     assert 'equals/ships below newest tag 1.9.0' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('1.2.3', (1, 2, 3)),
+    ('0.0.0', (0, 0, 0)),
+    ('v1.2.3', None),
+    ('1.2', None),
+    ('1.2.3.4', None),
+    ('1.2.3-beta', None),
+    ('', None),
+])
+def test_parse_semver(text, expected):
+    assert check_version.parse_semver(text) == expected
+
+
+@pytest.mark.parametrize(('newer', 'older', 'expected'), [
+    ('1.10.0', '1.9.0', True),
+    ('1.9.0', '1.10.0', False),
+    ('2.0.0', '1.99.99', True),
+    ('1.2.3', '1.2.3', False),
+    ('1.2.3', 'nope', False),
+    ('nope', '1.2.3', False),
+])
+def test_semver_gt(newer, older, expected):
+    assert check_version.semver_gt(newer, older) is expected
+
+
+def run_cli(repo, *args):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('GITHUB_EVENT_NAME', 'GITHUB_REF_TYPE', 'GITHUB_REF_NAME')}
+    return subprocess.run(['python3', SCRIPT, *args], cwd=repo, env=env,
+                          capture_output=True, text=True)
+
+
+def test_cli_is_semver(repo):
+    assert run_cli(repo, '--is-semver', '1.2.3').returncode == 0
+    assert run_cli(repo, '--is-semver', '1.2').returncode == 1
+    assert run_cli(repo, '--is-semver').returncode == 1
+
+
+def test_cli_semver_gt(repo):
+    assert run_cli(repo, '--semver-gt', '1.10.0', '1.9.0').returncode == 0
+    assert run_cli(repo, '--semver-gt', '1.9.0', '1.10.0').returncode == 1
+    assert run_cli(repo, '--semver-gt', '1.0.0').returncode == 1
+
+
+def test_cli_newest_tag_includes_the_tag_at_head(repo):
+    """release.sh asks before tagging, but the CLI must see every v* tag."""
+    run('tag', 'v1.2.0')
+    run('tag', 'v1.10.0')
+    result = run_cli(repo, '--newest-tag')
+    assert result.returncode == 0
+    assert result.stdout.strip() == '1.10.0'
+
+
+def test_cli_newest_tag_ignores_non_semver(repo):
+    run('tag', 'v1.2.0')
+    run('tag', 'v-next')
+    run('tag', 'not-a-version')
+    result = run_cli(repo, '--newest-tag')
+    assert result.stdout.strip() == '1.2.0'
+
+
+def test_cli_newest_tag_empty_without_tags(repo):
+    result = run_cli(repo, '--newest-tag')
+    assert result.returncode == 0
+    assert result.stdout.strip() == ''

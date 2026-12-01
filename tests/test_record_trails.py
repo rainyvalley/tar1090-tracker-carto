@@ -57,6 +57,22 @@ def test_unseen_trail_expires():
     assert "other" in app.trails
 
 
+def test_aircraft_count_cap_evicts_oldest_seen(monkeypatch):
+    monkeypatch.setattr(app, 'TRAILS_MAX_AIRCRAFT', 3)
+    for i, hex_id in enumerate(("aaa001", "aaa002", "aaa003", "aaa004")):
+        record([{"hex": hex_id, "lat": 54.0 + i * 0.1, "lon": -1.0}], 100 + i * 10)
+    assert set(app.trails) == {"aaa002", "aaa003", "aaa004"}
+
+
+def test_aircraft_count_cap_keeps_recently_seen_aircraft(monkeypatch):
+    monkeypatch.setattr(app, 'TRAILS_MAX_AIRCRAFT', 2)
+    record([{"hex": "abc", "lat": 54.0, "lon": -1.0}], 100)
+    record([{"hex": "def", "lat": 54.1, "lon": -1.0}], 110)
+    record([{"hex": "abc", "lat": 54.2, "lon": -1.0}], 120)  # abc seen again
+    record([{"hex": "ghi", "lat": 54.3, "lon": -1.0}], 130)
+    assert set(app.trails) == {"abc", "ghi"}
+
+
 def test_seen_timestamp_touches_other_trails_nevermind():
     record([{"hex": "abc", "lat": 54.0, "lon": -1.0}], 100)
     record([{"hex": "abc", "lat": 54.0, "lon": -2.0}], 400)  # exactly at expiry: kept

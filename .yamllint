@@ -4,7 +4,9 @@ extends: default
 
 rules:
   line-length:
-    max: 100
+    # build.yaml pins each base image as tag@sha256 (SEC), which needs ~120
+    # columns; everything else in the repo stays well under 100.
+    max: 140
   document-start: disable
   # GitHub Actions' `on:` key is a YAML bug turned feature; keys only.
   truthy:

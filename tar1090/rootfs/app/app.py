@@ -102,31 +102,50 @@ _HOSTNAME_RE = re.compile(r'[A-Za-z0-9._-]+|[0-9A-Fa-f:.]+')
 def build_tar1090_url(raw_host, port):
     """Build the aircraft.json URL from the configured host and port.
 
-    Accepts a bare host as well as values such as "http://host" or
-    "host:8080" that users commonly paste in; a port in the host wins.
+    Accepts a bare host as well as values such as "http://host",
+    "https://host" or "host:8080" that users commonly paste in; a port in the
+    host wins, and an https URL without a port defaults to 443 rather than to
+    tar1090_port (which is normally 8080).
     """
     raw = str(raw_host or '').strip()
+    scheme = 'http'
+    host = host_port = None
+    path = ''
     try:
-        host, host_port = str(ipaddress.IPv6Address(raw)), None  # bare IPv6
+        host = str(ipaddress.IPv6Address(raw))  # bare IPv6 literal
     except ValueError:
         try:
             parts = urlsplit(raw if '://' in raw else 'http://' + raw)
-            host, host_port = parts.hostname, parts.port
         except ValueError:
-            host, host_port = None, None
+            pass
+        else:
+            host, host_port, path = parts.hostname, parts.port, parts.path
+            if parts.scheme == 'https':
+                scheme = 'https'
+            elif parts.scheme != 'http':
+                logger.error(f"tar1090_host {raw!r} uses unsupported scheme "
+                             f"{parts.scheme!r}; using http")
 
-    if not host or not _HOSTNAME_RE.fullmatch(host):
+    valid_host = bool(host and _HOSTNAME_RE.fullmatch(host))
+    if not valid_host:
         logger.error(f"tar1090_host {raw!r} is not a valid host name or IP address")
-        host = raw
-    elif raw != host:
-        logger.warning(f"tar1090_host {raw!r} should be a bare host name or IP; using {host!r}")
-    if host_port and host_port != port:
-        logger.warning(f"Using port {host_port} from tar1090_host instead of tar1090_port {port}")
-        port = host_port
+        host, path = raw, ''
+    elif '://' in raw and path not in ('', '/'):
+        logger.warning(f"tar1090_host {raw!r} includes a path; using {host!r}")
 
-    if ':' in host:  # IPv6 literal
+    if host_port is not None:
+        if host_port != port:
+            logger.warning(f"Using port {host_port} from tar1090_host instead of tar1090_port {port}")
+        port = host_port
+    elif '://' in raw and scheme == 'https':
+        if port != 443:
+            logger.warning(f"tar1090_host {raw!r} is https without a port; "
+                           f"using 443 instead of tar1090_port {port}")
+        port = 443
+
+    if valid_host and ':' in host:  # IPv6 literal
         host = f"[{host}]"
-    return f"http://{host}:{port}/data/aircraft.json"
+    return f"{scheme}://{host}:{port}/data/aircraft.json"
 
 
 TAR1090_HOST = get_config_value('TAR1090_HOST', '192.0.2.100')
@@ -147,6 +166,10 @@ PORT = get_config_value('WEB_PORT', 5000, int)
 # paths. Unset means plain HTTP. (The add-on is reached through ingress.)
 TLS_CERT = get_config_value('WEB_TLS_CERT', '').strip()
 TLS_KEY = get_config_value('WEB_TLS_KEY', '').strip()
+# Cap on concurrent standalone HTTPS connections. Each connection costs a
+# thread and a TLS session; a client that opens many and stalls the handshake
+# must not be able to grow the process without bound.
+TLS_MAX_CONNECTIONS = 64
 
 TAR1090_URL = build_tar1090_url(TAR1090_HOST, TAR1090_PORT)
 
@@ -155,16 +178,20 @@ TAR1090_URL = build_tar1090_url(TAR1090_HOST, TAR1090_PORT)
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 HISTORY_LENGTH = 12  # snapshots kept for /api/history; the UI does not use them
 # Memory cap for /api/history: at most one snapshot per HISTORY_MIN_SPACING
-# seconds, and none for a feed with more than HISTORY_MAX_AIRCRAFT aircraft.
+# seconds, none for a feed with more than HISTORY_MAX_AIRCRAFT aircraft, and
+# at most HISTORY_MAX_BYTES of snapshot JSON in total. A busy feed would
+# otherwise keep 12 x 4 MB bodies for an endpoint the UI never reads.
 HISTORY_MIN_SPACING = 5
 HISTORY_MAX_AIRCRAFT = 2000
+HISTORY_MAX_BYTES = 8 * 1024 * 1024
 # Data older than this is treated as stale: the API stops serving aircraft
 # and health reports "degraded".
 STALE_AFTER = max(10, 3 * UPDATE_INTERVAL + 5)
 
 # Global variables to store aircraft data
 aircraft_data = {"aircraft": [], "now": 0, "messages": 0}
-aircraft_history = deque(maxlen=HISTORY_LENGTH)
+aircraft_history = deque()  # bounded by HISTORY_LENGTH and HISTORY_MAX_BYTES
+history_bytes = deque()  # serialized size of each aircraft_history entry
 last_success = None  # time.monotonic() of the last good fetch
 last_history = None  # time.monotonic() of the last stored history snapshot
 data_lock = threading.Lock()
@@ -177,6 +204,14 @@ data_lock = threading.Lock()
 TRAIL_MAX_POINTS = 720
 TRAIL_MIN_SPACING = 5
 TRAIL_EXPIRE = 300
+# Memory cap for the trails cache, like HISTORY_MAX_AIRCRAFT for the history
+# deque: a feed with many one-off hexes must not grow it without bound.
+TRAILS_MAX_AIRCRAFT = 2000
+# Upper bound on the points /api/trails serializes in one response. At 2000
+# aircraft x 720 points the JSON would be tens of megabytes; the endpoint
+# therefore serves only aircraft in the current feed, newest-seen first, and
+# stops at this many points.
+TRAILS_MAX_TOTAL_POINTS = 200000
 trails = {}  # hex -> {"points": [[lat, lon], ...], "last_point": t, "seen": t}
 
 # One keep-alive connection to tar1090 for the poller, instead of a new TCP
@@ -221,6 +256,26 @@ def sanitize_aircraft_data(data):
     return data
 
 
+def record_history(data):
+    """Store one /api/history snapshot; call with data_lock held.
+
+    Keeps at most HISTORY_LENGTH snapshots and HISTORY_MAX_BYTES of JSON in
+    total, dropping the oldest first. A single snapshot larger than the whole
+    budget is skipped rather than evicting every other snapshot.
+    """
+    size = len(json.dumps(data, separators=(',', ':')).encode('utf-8'))
+    if size > HISTORY_MAX_BYTES:
+        logger.debug("Not storing a %d-byte history snapshot (cap %d)",
+                     size, HISTORY_MAX_BYTES)
+        return
+    aircraft_history.append(data)
+    history_bytes.append(size)
+    while (len(aircraft_history) > HISTORY_LENGTH
+           or sum(history_bytes) > HISTORY_MAX_BYTES):
+        aircraft_history.popleft()
+        history_bytes.popleft()
+
+
 def record_trails(aircraft, now):
     """Add the latest positions to the trails; call with data_lock held."""
     for ac in aircraft:
@@ -243,6 +298,29 @@ def record_trails(aircraft, now):
             del points[0]
     for hex_id in [h for h, t in trails.items() if now - t["seen"] > TRAIL_EXPIRE]:
         del trails[hex_id]
+    # Evict the aircraft seen longest ago if the cap is exceeded, so one-off
+    # hexes cannot grow the cache beyond TRAILS_MAX_AIRCRAFT.
+    excess = len(trails) - TRAILS_MAX_AIRCRAFT
+    if excess > 0:
+        oldest = sorted(trails.items(), key=lambda item: item[1]["seen"])
+        for hex_id, _ in oldest[:excess]:
+            del trails[hex_id]
+
+
+def _reject_non_finite(token):
+    """json.loads parse_constant hook: NaN/Infinity literals are invalid JSON."""
+    raise ValueError(f"non-finite number {token!r} in tar1090 response")
+
+
+def contains_non_finite(value):
+    """True if value holds a float that is NaN or infinite (e.g. 1e309)."""
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(contains_non_finite(v) for v in value.values())
+    if isinstance(value, list):
+        return any(contains_non_finite(v) for v in value)
+    return False
 
 
 def fetch_aircraft_data():
@@ -262,7 +340,12 @@ def fetch_aircraft_data():
                 body += chunk
                 if len(body) > MAX_RESPONSE_BYTES:
                     return None, f"response larger than {MAX_RESPONSE_BYTES} bytes"
-        data = sanitize_aircraft_data(json.loads(body))
+        data = json.loads(body, parse_constant=_reject_non_finite)
+        if contains_non_finite(data):
+            # 1e309 parses to inf without calling parse_constant, so the
+            # finiteness walk is required as well as the parse hook.
+            return None, "tar1090 response contains a non-finite number"
+        data = sanitize_aircraft_data(data)
     except (requests.exceptions.RequestException, ValueError) as e:
         return None, str(e)
     if data is None:
@@ -301,7 +384,7 @@ def update_aircraft_data():
                 if (SHOW_HISTORY and len(new_data['aircraft']) <= HISTORY_MAX_AIRCRAFT
                         and (last_history is None
                              or last_success - last_history >= HISTORY_MIN_SPACING)):
-                    aircraft_history.append(new_data)
+                    record_history(new_data)
                     last_history = last_success
                 record_trails(new_data['aircraft'], last_success)
             count = len(new_data['aircraft'])
@@ -331,10 +414,22 @@ def update_aircraft_data():
 # dashboard iframes. Set FRAME_ANCESTORS (for example 'self') to restrict
 # who may embed it, e.g. for a standalone run.
 _FRAME_ANCESTORS_RE = re.compile(r"[A-Za-z0-9:/.*' -]+")
-FRAME_ANCESTORS = get_config_value('FRAME_ANCESTORS', '').strip()
-if FRAME_ANCESTORS and not _FRAME_ANCESTORS_RE.fullmatch(FRAME_ANCESTORS):
-    logger.warning("Ignoring FRAME_ANCESTORS: it contains characters that are not allowed")
-    FRAME_ANCESTORS = ''
+
+
+def sanitize_frame_ancestors(value):
+    """Return value if it is a safe frame-ancestors list, else empty.
+
+    The value is interpolated into the Content-Security-Policy header, so
+    only the characters used by origins and 'self' are accepted.
+    """
+    value = (value or '').strip()
+    if value and not _FRAME_ANCESTORS_RE.fullmatch(value):
+        logger.warning("Ignoring FRAME_ANCESTORS: it contains characters that are not allowed")
+        return ''
+    return value
+
+
+FRAME_ANCESTORS = sanitize_frame_ancestors(get_config_value('FRAME_ANCESTORS', ''))
 
 CONTENT_SECURITY_POLICY = "; ".join([
     "default-src 'self'",
@@ -389,9 +484,12 @@ def get_aircraft_history():
         if limit < 0:
             return jsonify({"error": "limit must be a whole number, 0 or more"}), 400
     with data_lock:
-        history = list(aircraft_history)
-    if limit is not None:
-        history = history[-limit:] if limit > 0 else []
+        if limit is None:
+            history = list(aircraft_history)
+        elif limit > 0:
+            history = list(aircraft_history)[-limit:]
+        else:
+            history = []
     return jsonify({"history": history})
 
 
@@ -402,7 +500,23 @@ def get_trails():
     with data_lock:
         if data_is_stale():
             return jsonify({"trails": {}, "stale": True})
-        data = {h: list(t["points"]) for h, t in trails.items() if len(t["points"]) > 1}
+        # Only aircraft in the current feed get a trail: the map has no marker
+        # for any other hex, so those points would just be bytes on the wire.
+        # Newest-seen first, then stop at TRAILS_MAX_TOTAL_POINTS.
+        current = {str(ac.get('hex', '')).strip().lower()
+                   for ac in aircraft_data.get('aircraft', [])}
+        candidates = sorted(
+            ((hex_id, trail) for hex_id, trail in trails.items()
+             if hex_id in current and len(trail["points"]) > 1),
+            key=lambda item: item[1]["seen"], reverse=True)
+        data = {}
+        budget = TRAILS_MAX_TOTAL_POINTS
+        for hex_id, trail in candidates:
+            if budget <= 0:
+                break
+            points = trail["points"][-budget:]
+            data[hex_id] = list(points)
+            budget -= len(points)
     return jsonify({"trails": data, "stale": False})
 
 
@@ -422,7 +536,11 @@ def get_config():
         "carto_api_key": CARTO_API_KEY,
         "map_center_lat": MAP_CENTER_LAT,
         "map_center_lon": MAP_CENTER_LON,
-        "map_zoom": MAP_ZOOM
+        "map_zoom": MAP_ZOOM,
+        # The UI uses these to size its own trail buffer and sample rate
+        # instead of hard-coding copies that drift from the add-on's.
+        "trail_max_points": TRAIL_MAX_POINTS,
+        "trail_min_spacing": TRAIL_MIN_SPACING
     })
 
 
@@ -501,14 +619,18 @@ def tls_warnings(bind_host, cert, key, addon=False):
             "WEB_TLS_KEY to serve HTTPS."]
 
 
-def serve_https(flask_app, host, port, cert, key):
-    """Serve the app over HTTPS with the standard library (no extra package).
+def make_tls_server(flask_app, host, port, cert, key,
+                    max_connections=TLS_MAX_CONNECTIONS):
+    """Return a wsgiref HTTPS server, or raise OSError / ssl.SSLError.
 
     Each connection is wrapped in its own thread with a handshake timeout, so
-    a client that stalls during the handshake cannot block the others.
+    a client that stalls during the handshake cannot block the others. At most
+    max_connections are served at once; further connections are closed at
+    once, so a TLS flood cannot create unbounded threads. HTTP/1.1 keep-alive
+    lets one connection serve many polls (one handshake instead of one per
+    request).
     """
     import socket
-    import ssl
     from socketserver import ThreadingMixIn
     from wsgiref.simple_server import (WSGIServer, WSGIRequestHandler,
                                        make_server)
@@ -518,27 +640,68 @@ def serve_https(flask_app, host, port, cert, key):
     context.load_cert_chain(cert, key)
 
     class QuietHandler(WSGIRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
         def log_message(self, fmt, *args):
             logger.debug("%s - %s", self.client_address[0], fmt % args)
+
+        def handle(self):
+            try:
+                super().handle()
+            except (ConnectionError, ssl.SSLError) as e:
+                # A client closing an idle keep-alive connection is normal.
+                logger.debug("HTTPS connection from %s ended: %s",
+                             self.client_address[0], e)
 
     class TLSServer(ThreadingMixIn, WSGIServer):
         daemon_threads = True
         address_family = (socket.AF_INET6 if ':' in host
                           else socket.AF_INET)
 
+        def __init__(self, *args, **kwargs):
+            self.connection_slots = threading.BoundedSemaphore(max_connections)
+            super().__init__(*args, **kwargs)
+
+        def process_request(self, request, client_address):
+            if not self.connection_slots.acquire(blocking=False):
+                logger.warning("Refusing HTTPS connection from %s: %d already active",
+                               client_address[0], max_connections)
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                self.connection_slots.release()
+                raise
+
         def process_request_thread(self, request, client_address):
             try:
                 request.settimeout(10)
                 request = context.wrap_socket(request, server_side=True)
             except (OSError, ssl.SSLError) as e:
-                logger.debug("TLS handshake from %s failed: %s", client_address[0], e)
+                logger.debug("TLS handshake from %s failed: %s",
+                             client_address[0], e)
                 self.close_request(request)
+                self.connection_slots.release()
                 return
-            super().process_request_thread(request, client_address)
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self.connection_slots.release()
 
-    server = make_server(host, port, flask_app, server_class=TLSServer,
-                         handler_class=QuietHandler)
-    server.serve_forever()
+        def handle_error(self, request, client_address):
+            logger.debug("HTTPS connection from %s ended with an error",
+                         client_address[0], exc_info=True)
+
+    return make_server(host, port, flask_app, server_class=TLSServer,
+                       handler_class=QuietHandler)
+
+
+def serve_https(flask_app, host, port, cert, key,
+                max_connections=TLS_MAX_CONNECTIONS):
+    """Serve the app over HTTPS with the standard library (no extra package)."""
+    make_tls_server(flask_app, host, port, cert, key,
+                    max_connections).serve_forever()
 
 
 if __name__ == '__main__':
@@ -561,7 +724,11 @@ if __name__ == '__main__':
             serve_https(app, BIND_HOST, PORT, TLS_CERT, TLS_KEY)
             sys.exit(0)
         except (OSError, ssl.SSLError) as e:
-            logger.warning(f"HTTPS failed ({e}). Using plain HTTP.")
+            # Falling back to HTTP would silently expose the page and the
+            # Carto key in clear text on the address the user asked to secure.
+            logger.error(f"HTTPS failed ({e}); refusing to fall back to plain HTTP. "
+                         "Fix WEB_TLS_CERT/WEB_TLS_KEY and restart.")
+            sys.exit(1)
 
     try:
         from waitress import serve

@@ -11,9 +11,9 @@ Python/Flask + vanilla JS — no compiled code. pytest suite in `tests/`;
 ```
 repository.json                     # HA add-on repository descriptor (no version field)
 tar1090/config.yaml                 # add-on manifest — the version lives here and nowhere else
-tar1090/build.yaml                  # HA base image per arch (3.24 on 64-bit, 3.22 on the
-                                    # frozen 32-bit bases) + OCI labels
-tar1090/Dockerfile                  # python3 + flask/requests/waitress, CMD /usr/bin/run.sh
+tar1090/build.yaml                  # HA base image per arch, pinned tag@sha256 (3.24 on 64-bit,
+                                    # 3.22 on the frozen 32-bit bases)
+tar1090/Dockerfile                  # python3 + flask/requests/waitress + OCI labels, CMD /usr/bin/run.sh
 tar1090/rootfs/usr/bin/run.sh       # reads /data/options.json, exports env, starts the app
 tar1090/rootfs/app/app.py           # Flask app + all /api/* endpoints
 tar1090/rootfs/var/www/tar1090/     # index.html, script.js, style.css, vendored Leaflet + MapLibre
@@ -23,7 +23,8 @@ scripts/release.sh                  # the release tool — use it, never hand-bu
 scripts/make-cert.sh                # self-signed certificate for standalone HTTPS
 .github/workflows/ci.yml            # push/PR: pytest, version check, shellcheck, yamllint, image smoke test
 .github/workflows/release.yml       # tag-triggered only: publishes the GitHub Release
-.github/scripts/                    # CI helpers: check_version.py, check_html_refs.py, smoke_test.py
+.github/scripts/                    # CI helpers: check_version.py, check_html_refs.py,
+                                    # smoke_test.py, build_from.py (reads build.yaml)
 tests/                              # pytest suite (pinned deps: requirements-dev.txt)
 simple-start.sh                     # standalone run outside HA
 ```

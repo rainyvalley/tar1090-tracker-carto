@@ -45,6 +45,7 @@ def reset_state():
     with app.data_lock:
         app.aircraft_data = {"aircraft": [], "now": 0, "messages": 0}
         app.aircraft_history.clear()
+        app.history_bytes.clear()
         app.trails.clear()
         app.last_success = None
 
@@ -64,7 +65,7 @@ def feed_aircraft(aircraft):
         app.last_success = time.monotonic()
         app.record_trails(aircraft, app.last_success)
         if app.SHOW_HISTORY:
-            app.aircraft_history.append(app.aircraft_data)
+            app.record_history(app.aircraft_data)
 
 
 @pytest.fixture

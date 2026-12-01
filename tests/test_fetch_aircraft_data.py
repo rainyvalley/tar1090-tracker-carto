@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 import app
 
 
@@ -67,3 +69,39 @@ def test_redirects_are_not_followed(monkeypatch):
     assert data is None
     assert 'redirect' in error
     assert seen['allow_redirects'] is False
+
+
+@pytest.mark.parametrize('literal', [b'NaN', b'Infinity', b'-Infinity'])
+def test_non_finite_constant_rejected(monkeypatch, literal):
+    """NaN/Infinity literals are invalid JSON and must fail the poll."""
+    body = b'{"now": ' + literal + b', "aircraft": []}'
+    monkeypatch.setattr(app, '_session', FakeSession(body))
+    data, error = app.fetch_aircraft_data()
+    assert data is None
+    assert 'non-finite' in error
+
+
+def test_non_finite_overflow_rejected(monkeypatch):
+    """1e309 becomes inf without parse_constant, so the post-parse walk counts."""
+    body = b'{"now": 1e309, "aircraft": [{"hex": "a1b2c3"}]}'
+    monkeypatch.setattr(app, '_session', FakeSession(body))
+    data, error = app.fetch_aircraft_data()
+    assert data is None
+    assert 'non-finite' in error
+
+
+def test_non_finite_nested_field_rejected(monkeypatch):
+    body = b'{"now": 1, "aircraft": [{"hex": "a1b2c3", "alt_baro": -1e309}]}'
+    monkeypatch.setattr(app, '_session', FakeSession(body))
+    data, error = app.fetch_aircraft_data()
+    assert data is None
+    assert 'non-finite' in error
+
+
+def test_oversized_response_refused(monkeypatch):
+    monkeypatch.setattr(app, 'MAX_RESPONSE_BYTES', 16)
+    monkeypatch.setattr(app, '_session',
+                        FakeSession(b'{"now": 1, "aircraft": [{"hex": "a1b2c3"}]}'))
+    data, error = app.fetch_aircraft_data()
+    assert data is None
+    assert 'larger than 16 bytes' in error

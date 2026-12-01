@@ -28,6 +28,22 @@ CHANGELOGS = ('CHANGELOG.md', 'tar1090/CHANGELOG.md')
 SEMVER_RE = re.compile(r'^(\d+)\.(\d+)\.(\d+)$')
 
 
+def parse_semver(text):
+    """Return (major, minor, patch) for an x.y.z string, else None.
+
+    Also the CLI for scripts/release.sh (`--is-semver`, `--semver-gt`,
+    `--newest-tag`), so both callers compare versions the same way.
+    """
+    match = SEMVER_RE.match(str(text))
+    return tuple(map(int, match.groups())) if match else None
+
+
+def semver_gt(newer, older):
+    """True when version newer is strictly greater than version older."""
+    a, b = parse_semver(newer), parse_semver(older)
+    return a is not None and b is not None and a > b
+
+
 def git(*args):
     result = subprocess.run(['git', *args], capture_output=True, text=True)
     if result.returncode != 0:
@@ -43,16 +59,24 @@ def config_version():
     return match.group(1)
 
 
-def newest_tag():
+def tag_versions(exclude_head=True):
+    """Return [(version_tuple, version_string)] for every v* SemVer tag."""
     # A tag that points at HEAD is the commit under test; it must not count as
     # the version to beat.
-    at_head = set(git('tag', '--points-at', 'HEAD').split())
-    tags = [t[1:] for t in git('tag', '--list').splitlines()
-            if re.match(r'^v\d', t) and t not in at_head]
-    tags = [t for t in tags if SEMVER_RE.match(t)]
-    if not tags:
-        return None
-    return max(tags, key=lambda t: tuple(map(int, t.split('.'))))
+    at_head = set(git('tag', '--points-at', 'HEAD').split()) if exclude_head else set()
+    found = []
+    for tag in git('tag', '--list').splitlines():
+        if tag in at_head or not tag.startswith('v'):
+            continue
+        parsed = parse_semver(tag[1:])
+        if parsed is not None:
+            found.append((parsed, tag[1:]))
+    return found
+
+
+def newest_tag(exclude_head=True):
+    versions = tag_versions(exclude_head)
+    return max(versions)[1] if versions else None
 
 
 def head_touched_config():
@@ -86,7 +110,7 @@ def tag_mode(ref_name):
 
 def push_mode():
     version = config_version()
-    if not SEMVER_RE.match(version):
+    if parse_semver(version) is None:
         fail(f'{CONFIG} version {version!r} is not x.y.z')
 
     bump_ts = int(git('log', '-1', '--format=%ct', '--', CONFIG) or 0)
@@ -100,9 +124,8 @@ def push_mode():
              f'version (./scripts/release.sh) before pushing.')
 
     newest = newest_tag()
-    head = tuple(map(int, version.split('.')))
     if bumped_in_head and newest is not None:
-        if head <= tuple(map(int, newest.split('.'))):
+        if not semver_gt(version, newest):
             fail(f'{CONFIG} is changed in this commit but {version} is not newer than '
                  f'the newest tag {newest}; a bump must raise the version so HA '
                  f'sees an update.')
@@ -110,7 +133,7 @@ def push_mode():
     for changelog in CHANGELOGS:
         if f'## [{version}]' not in git('show', f'HEAD:{changelog}'):
             fail(f'{changelog} has no "## [{version}]" section for the shipped version')
-    if newest and head <= tuple(map(int, newest.split('.'))) and not bumped_in_head:
+    if newest and not semver_gt(version, newest) and not bumped_in_head:
         print(f'note: {CONFIG} ({version}) equals/ships below newest tag {newest}; '
               f'{ROOTFS} is unchanged since the bump, so this is deliverable')
     print(f'config version {version} is deliverable (rootfs <= config bump, '
@@ -119,10 +142,24 @@ def push_mode():
 
 
 def main():
+    args = sys.argv[1:]
+    if args and args[0] == '--is-semver':
+        return 0 if len(args) == 2 and parse_semver(args[1]) else 1
+    if args and args[0] == '--semver-gt':
+        if len(args) != 3 or not semver_gt(args[1], args[2]):
+            return 1
+        return 0
+    if args and args[0] == '--newest-tag':
+        if len(args) != 1:
+            return 2
+        print(newest_tag(exclude_head=False) or '')
+        return 0
+
     event = os.environ.get('GITHUB_EVENT_NAME', '')
     ref_name = os.environ.get('GITHUB_REF_NAME', '')
+    tag_version = ref_name[1:] if ref_name.startswith('v') else ref_name
     if event == 'push' and os.environ.get('GITHUB_REF_TYPE') == 'tag' \
-            and SEMVER_RE.match(ref_name[1:] if ref_name.startswith('v') else ''):
+            and parse_semver(tag_version):
         return tag_mode(ref_name)
     return push_mode()
 

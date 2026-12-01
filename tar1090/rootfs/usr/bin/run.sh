@@ -7,6 +7,9 @@ CONFIG_PATH=/data/options.json
 [ -r "$CONFIG_PATH" ] || bashio::exit.nok "Cannot read $CONFIG_PATH"
 
 # Read all options in one jq pass instead of one jq process per key.
+# The option set is defined once in config.yaml; this jq list, the export list
+# below and app.py's get_config_value() calls must cover exactly the same keys.
+# tests/test_option_coverage.py fails on any key missing from one of them.
 # null becomes "" (same as the old select(. != null) -> empty fallback).
 # Fields are joined with the ASCII unit separator (0x1f), not tabs: tab is IFS
 # whitespace, so read would collapse an empty field (e.g. a cleared
