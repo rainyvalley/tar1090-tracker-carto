@@ -1,6 +1,6 @@
 ---
 name: "Tar1090 Aircraft Tracker"
-version: "1.3.8"
+version: "1.3.9"
 slug: "tar1090"
 description: "Displays aircraft from tar1090 on an interactive map"
 arch:
@@ -40,8 +40,8 @@ schema:
   tar1090_port: port
   update_interval: int(1,60)
   show_history: bool
-  map_center_lat: float
-  map_center_lon: float
+  map_center_lat: float(-90,90)
+  map_center_lon: float(-180,180)
   map_zoom: int(1,18)
   auto_center: bool
   map_provider: list(carto_light|carto_dark|carto_voyager|esri_satellite)

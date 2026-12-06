@@ -104,7 +104,7 @@ def test_trails_fresh_multi_point_only(client):
              {"hex": "d4e5f6", "lat": 55.0, "lon": -2.0}], 1010)
         # /api/trails only serves trails of aircraft in the current feed.
         app.aircraft_data = {"aircraft": [{"hex": "a1b2c3"}, {"hex": "d4e5f6"}],
-                             "now": 1010, "messages": 1}
+                             "now": int(time.time()), "messages": 1}
         app.last_success = time.monotonic()  # fresh, so /api/trails serves them
     body = client.get('/api/trails').get_json()
     assert body['stale'] is False
@@ -121,7 +121,7 @@ def test_trails_only_include_aircraft_in_the_current_feed(client):
         app.record_trails([{"hex": "abc123", "lat": 54.1, "lon": -1.1}], 1010)
         app.record_trails([{"hex": "def456", "lat": 55.0, "lon": -2.0}], 1000)
         app.record_trails([{"hex": "def456", "lat": 55.1, "lon": -2.1}], 1010)
-        app.aircraft_data = {"aircraft": [{"hex": "ABC123"}], "now": 1010, "messages": 1}
+        app.aircraft_data = {"aircraft": [{"hex": "ABC123"}], "now": int(time.time()), "messages": 1}
         app.last_success = time.monotonic()
     body = client.get('/api/trails').get_json()
     assert body['stale'] is False
@@ -139,7 +139,7 @@ def test_trails_are_capped_at_the_total_point_budget(client, monkeypatch):
                     seen + step * app.TRAIL_MIN_SPACING)
             app.trails[hex_id]['seen'] = seen  # newest-seen ordering
         app.aircraft_data = {"aircraft": [{"hex": "aaa111"}, {"hex": "bbb222"}],
-                             "now": 1010, "messages": 1}
+                             "now": int(time.time()), "messages": 1}
         app.last_success = time.monotonic()
     body = client.get('/api/trails').get_json()
     total = sum(len(points) for points in body['trails'].values())
@@ -267,3 +267,47 @@ def test_non_finite_upstream_never_reaches_api(client, monkeypatch):
         text = client.get(route).get_data(as_text=True)
         json.loads(text, parse_constant=_reject_constant)
     assert app.aircraft_data['aircraft'] == []
+
+
+@pytest.mark.usefixtures('reset_state_fixture')
+def test_each_distinct_poll_failure_cause_is_logged(caplog, monkeypatch):
+    """After the first failure, a later different cause must still warn.
+
+    The README says the log explains a broken connection; once the poller was
+    marked disconnected the old code logged every later cause at debug only,
+    so a 401/403/TLS/DNS change was invisible at the default log level.
+    """
+    results = iter([
+        (None, 'HTTP 401'),
+        (None, 'HTTP 401'),
+        ({'now': int(time.time()), 'aircraft': []}, None),  # recovered
+        (None, 'HTTP 401'),
+        (None, 'HTTP 403'),
+    ])
+
+    def fake_fetch():
+        return next(results)
+
+    sleeps = []
+
+    def stop(_):
+        # One sleep per loop pass: let every scripted poll run, then stop.
+        sleeps.append(_)
+        if len(sleeps) == 5:
+            raise SystemExit
+
+    monkeypatch.setattr(app, 'fetch_aircraft_data', fake_fetch)
+    monkeypatch.setattr(app.time, 'sleep', stop)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(SystemExit):
+            app.update_aircraft_data()
+
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING
+                and 'Cannot get data' in r.getMessage()]
+    # First 401, the repeated 401 stays at debug, then 401 again after the
+    # successful poll, then the changed cause 403.
+    assert len(warnings) == 3
+    assert 'HTTP 401' in warnings[0]
+    assert 'HTTP 401' in warnings[1]
+    assert 'HTTP 403' in warnings[2]

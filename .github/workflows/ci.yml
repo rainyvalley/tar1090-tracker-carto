@@ -30,7 +30,9 @@ jobs:
           cache-dependency-path: requirements-dev.txt
 
       - name: Install test dependencies
-        run: pip install -r requirements-dev.txt
+        # requirements-dev.txt is a fully hashed lock (direct + transitive
+        # deps); --require-hashes refuses anything not pinned and hashed.
+        run: pip install --require-hashes -r requirements-dev.txt
 
       - name: Compile app.py
         run: python -m py_compile tar1090/rootfs/app/app.py
@@ -55,7 +57,17 @@ jobs:
         run: python .github/scripts/check_html_refs.py
 
       - name: Verify vendored libraries
-        run: cd tar1090/rootfs/var/www/tar1090/vendor && sha256sum -c SHA256SUMS
+        # sha256sum -c only proves the listed files match; compare the file
+        # lists too, so a stray or missing vendor file cannot ship unchecked.
+        run: |
+          cd tar1090/rootfs/var/www/tar1090/vendor
+          sha256sum -c SHA256SUMS
+          listed=$(mktemp)
+          present=$(mktemp)
+          trap 'rm -f "$listed" "$present"' EXIT
+          awk '{print $2}' SHA256SUMS | sort > "$listed"
+          find . -type f ! -name SHA256SUMS ! -name README.md -printf '%P\n' | sort > "$present"
+          diff -u "$listed" "$present"
 
       - name: Lint YAML manifests
         run: yamllint tar1090/config.yaml tar1090/build.yaml repository.json

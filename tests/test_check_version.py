@@ -8,6 +8,8 @@ import pytest
 
 SCRIPT = os.path.abspath(os.path.join(
     os.path.dirname(__file__), '..', '.github', 'scripts', 'check_version.py'))
+RELEASE_WORKFLOW = os.path.abspath(os.path.join(
+    os.path.dirname(SCRIPT), '..', 'workflows', 'release.yml'))
 
 spec = importlib.util.spec_from_file_location('check_version', SCRIPT)
 check_version = importlib.util.module_from_spec(spec)
@@ -79,6 +81,68 @@ def ship(version):
     run('tag', f'v{version}')
 
 
+def commit_dated(message, date):
+    """Commit the staged tree with a fixed author/committer date."""
+    env = {**os.environ, 'GIT_AUTHOR_DATE': date, 'GIT_COMMITTER_DATE': date}
+    subprocess.run(['git', 'commit', '-q', '-m', message], check=True,
+                   capture_output=True, env=env)
+
+
+def test_rootfs_change_after_bump_fails(repo, capsys):
+    ship('1.0.1')
+    write(os.path.join(check_version.ROOTFS, 'app', 'app.py'), 'print(1)\n')
+    run('add', '.')
+    run('commit', '-q', '-m', 'code change')
+    with pytest.raises(SystemExit) as exc:
+        check_version.push_mode()
+    assert exc.value.code == 1
+    assert 'changed after the last version bump' in capsys.readouterr().out
+
+
+def test_rootfs_change_merged_from_older_branch_fails(repo, capsys):
+    """A PR forked before a release and merged after it is still undeliverable.
+
+    The feature commit's date is older than the bump, so the old
+    timestamp comparison called it deliverable.
+    """
+    ship('1.0.1')
+    run('checkout', '-q', '-b', 'feature', 'HEAD~1')
+    write(os.path.join(check_version.ROOTFS, 'app', 'app.py'), 'print(1)\n')
+    run('add', '.')
+    commit_dated('feature change', '2020-01-01T00:00:00+0000')
+    run('checkout', '-q', 'main')
+    run('merge', '-q', '--no-ff', 'feature', '-m', 'merge feature')
+    with pytest.raises(SystemExit) as exc:
+        check_version.push_mode()
+    assert exc.value.code == 1
+    assert 'changed after the last version bump' in capsys.readouterr().out
+
+
+def test_config_edit_without_a_version_change_does_not_mask_rootfs_changes(repo, capsys):
+    """A config.yaml edit is not a bump unless the version value changed.
+
+    Before this, any CONFIG edit set bumped_in_head (and moved the diff base),
+    so a commit that also changed rootfs reported the old version deliverable.
+    """
+    ship('1.0.1')
+    write(check_version.CONFIG, 'version: "1.0.1"\nschema:\n  new_key: str\n')
+    write(os.path.join(check_version.ROOTFS, 'app', 'app.py'), 'print(1)\n')
+    run('add', '.')
+    run('commit', '-q', '-m', 'schema edit plus code change')
+    with pytest.raises(SystemExit) as exc:
+        check_version.push_mode()
+    assert exc.value.code == 1
+    assert 'changed after the last version bump' in capsys.readouterr().out
+
+
+def test_config_edit_without_a_version_change_is_deliverable(repo, capsys):
+    ship('1.0.1')
+    write(check_version.CONFIG, 'version: "1.0.1"\nschema:\n  new_key: str\n')
+    run('commit', '-q', '-am', 'schema edit only')
+    assert check_version.push_mode() == 0
+    assert check_version.version_changed_in_head() is False
+
+
 def test_note_compares_versions_numerically(repo, capsys):
     """1.10.0 is newer than 1.9.0, not "below" it as strings would say."""
     ship('1.9.0')
@@ -123,11 +187,19 @@ def test_semver_gt(newer, older, expected):
     assert check_version.semver_gt(newer, older) is expected
 
 
-def run_cli(repo, *args):
-    env = {k: v for k, v in os.environ.items()
-           if k not in ('GITHUB_EVENT_NAME', 'GITHUB_REF_TYPE', 'GITHUB_REF_NAME')}
-    return subprocess.run(['python3', SCRIPT, *args], cwd=repo, env=env,
+def run_cli(repo, *args, env=None):
+    base = {k: v for k, v in os.environ.items()
+            if k not in ('GITHUB_EVENT_NAME', 'GITHUB_REF_TYPE', 'GITHUB_REF_NAME')}
+    base.update(env or {})
+    return subprocess.run(['python3', SCRIPT, *args], cwd=repo, env=base,
                           capture_output=True, text=True)
+
+
+def release_env(tag):
+    """The environment release.yml sets so check_version.py runs tag mode."""
+    return {'GITHUB_EVENT_NAME': 'push',
+            'GITHUB_REF_TYPE': 'tag',
+            'GITHUB_REF_NAME': tag}
 
 
 def test_cli_is_semver(repo):
@@ -163,3 +235,76 @@ def test_cli_newest_tag_empty_without_tags(repo):
     result = run_cli(repo, '--newest-tag')
     assert result.returncode == 0
     assert result.stdout.strip() == ''
+
+
+def test_cli_checks_the_tag_when_the_release_workflow_runs(repo):
+    """release.yml forces tag mode, so a manual dispatch validates the tag too.
+
+    Without the workflow's env, a workflow_dispatch run fell through to push
+    mode and never compared config.yaml with the requested tag.
+    """
+    ship('1.0.1')
+    result = run_cli(repo, env=release_env('v1.0.1'))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'matches tag v1.0.1' in result.stdout
+    assert 'is deliverable' not in result.stdout  # push-mode wording
+
+
+def test_tag_mode_rejects_config_that_does_not_match_the_tag(repo):
+    for changelog in check_version.CHANGELOGS:
+        write(changelog, '# Changelog\n\n## [1.0.0]\n')
+    run('add', '.')
+    run('commit', '-q', '-m', 'notes')
+    run('tag', 'v1.0.1')
+
+    result = run_cli(repo, env=release_env('v1.0.1'))
+    assert result.returncode == 1
+    assert 'says version 1.0.0 but the pushed tag is v1.0.1' in result.stdout
+
+
+def test_tag_mode_requires_a_changelog_section_for_the_tag(repo):
+    write(check_version.CONFIG, 'version: "1.0.1"\n')
+    for changelog in check_version.CHANGELOGS:
+        write(changelog, '# Changelog\n\n## [1.0.0]\n')
+    run('add', '.')
+    run('commit', '-q', '-m', 'bump without matching notes')
+    run('tag', 'v1.0.1')
+
+    result = run_cli(repo, env=release_env('v1.0.1'))
+    assert result.returncode == 1
+    assert 'has no "## [1.0.1]" section' in result.stdout
+
+
+def test_release_workflow_forces_tag_mode_for_every_run():
+    with open(RELEASE_WORKFLOW, 'r', encoding='utf-8') as f:
+        workflow = f.read()
+    step = workflow.split('Check version deliverability', 1)[1]
+    # The default GITHUB_* variables cannot be overridden, so the tag is
+    # passed explicitly; a manual dispatch must not fall back to push mode.
+    assert 'RELEASE_TAG: v${{ steps.get_version.outputs.VERSION }}' in step
+    assert 'check_version.py --tag "$RELEASE_TAG"' in step
+
+
+def test_cli_tag_argument_checks_the_tag(repo):
+    ship('1.0.1')
+    result = run_cli(repo, '--tag', 'v1.0.1')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'matches tag v1.0.1' in result.stdout
+
+
+def test_cli_tag_argument_rejects_a_mismatch(repo):
+    for changelog in check_version.CHANGELOGS:
+        write(changelog, '# Changelog\n\n## [1.0.0]\n')
+    run('add', '.')
+    run('commit', '-q', '-m', 'notes')
+    run('tag', 'v1.0.1')
+
+    result = run_cli(repo, '--tag', 'v1.0.1')
+    assert result.returncode == 1
+    assert 'says version 1.0.0 but the pushed tag is v1.0.1' in result.stdout
+
+
+def test_cli_tag_argument_rejects_a_malformed_tag(repo):
+    result = run_cli(repo, '--tag', '1.0.1')
+    assert result.returncode == 1
+    assert '--tag expects a tag like v1.2.3' in result.stdout

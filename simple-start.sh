@@ -1,12 +1,26 @@
 #!/bin/bash
 # Run the tracker without Home Assistant, from a checkout of this repository.
-# Requires Python 3 with Flask and Requests (waitress is used if installed).
+# Requires Python 3 with Flask and Requests.
 #
 # The web server has no authentication and, by default, listens only on this
 # machine (127.0.0.1). To reach it from another device on a trusted network,
 # run it with BIND_HOST=0.0.0.0. Never forward the port to the internet.
 
 set -euo pipefail
+
+# Resolve this script's real directory first, so invoking it through a symlink
+# (e.g. ~/bin/simple-start -> checkout/simple-start.sh) still finds the
+# checkout. The relative TLS paths below stay anchored to the caller's $PWD.
+SOURCE=${BASH_SOURCE[0]}
+while [ -L "$SOURCE" ]; do
+    SOURCE_DIR=$(cd -P "$(dirname -- "$SOURCE")" && pwd)
+    SOURCE=$(readlink -- "$SOURCE")
+    case "$SOURCE" in
+        /*) ;;
+        *) SOURCE="$SOURCE_DIR/$SOURCE" ;;
+    esac
+done
+SCRIPT_DIR=$(cd -P "$(dirname -- "$SOURCE")" && pwd)
 
 # Configuration
 TAR1090_HOST=${TAR1090_HOST:-"192.0.2.100"}
@@ -21,6 +35,19 @@ MAP_PROVIDER=${MAP_PROVIDER:-"carto_dark"}
 CARTO_API_KEY=${CARTO_API_KEY:-""}
 BIND_HOST=${BIND_HOST:-"127.0.0.1"}
 WEB_PORT=${WEB_PORT:-"8099"}
+# WEB_PORT is handed to the web server unchanged. Reject anything that is not a
+# decimal port here, or bind() fails later with a confusing traceback.
+case "$WEB_PORT" in
+    ''|*[!0-9]*)
+        echo "❌ WEB_PORT must be a number between 1 and 65535, got: '$WEB_PORT'" >&2
+        exit 1
+        ;;
+esac
+if [ "${#WEB_PORT}" -gt 5 ] ||
+   [ "$((10#$WEB_PORT))" -lt 1 ] || [ "$((10#$WEB_PORT))" -gt 65535 ]; then
+    echo "❌ WEB_PORT must be between 1 and 65535, got: '$WEB_PORT'" >&2
+    exit 1
+fi
 # Optional CSP frame-ancestors value, e.g. "'self'". Empty = no restriction.
 FRAME_ANCESTORS=${FRAME_ANCESTORS:-""}
 # Optional HTTPS: paths to a certificate and its key (see scripts/make-cert.sh)
@@ -57,5 +84,5 @@ export MAP_CENTER_LAT MAP_CENTER_LON MAP_ZOOM AUTO_CENTER
 export MAP_PROVIDER CARTO_API_KEY BIND_HOST WEB_PORT FRAME_ANCESTORS WEB_TLS_CERT WEB_TLS_KEY
 
 # Start the Python app
-cd "$(dirname "$0")/tar1090/rootfs/app" || exit 1
+cd "$SCRIPT_DIR/tar1090/rootfs/app" || exit 1
 exec python3 app.py

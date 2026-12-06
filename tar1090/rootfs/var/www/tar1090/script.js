@@ -7,6 +7,11 @@ class AircraftTracker {
         this.trailPoints = new Map();
         this.trailLines = new Map();
         this.trailLastAdd = new Map(); // hex -> ms when the latest point was appended
+        // hex -> ms when its marker was last dropped. The trail itself is kept
+        // for a while: a poll without lat/lon (or a brief dropout) must not
+        // erase the path the add-on has already recorded.
+        this.trailGone = new Map();
+        this.trailRetainMs = 5 * 60 * 1000;
         this.config = {};
         this.showHistory = false;
         // Overridden by /api/config so the client samples at the add-on's
@@ -17,7 +22,15 @@ class AircraftTracker {
         this.listRows = new Map(); // hex -> { item, html } for the aircraft list
         this.userMovedMap = false;
         this.autoFitting = false;
-        this.trailsLoaded = false;  // recorded paths fetched since the last stale spell
+        // True once the recorded paths were fetched with markers present to
+        // attach them to. It is only latched after a successful fetch that had
+        // something to hydrate, so an empty first poll or an early Trails
+        // click is retried on the next poll instead of losing the history.
+        this.trailsLoaded = false;
+        // True while a /api/trails request is in flight. A poll that lands
+        // before the previous (possibly multi-MB) response arrives must not
+        // start another one: the requests would stack up on a slow link.
+        this.trailsPending = false;
 
         this.init();
     }
@@ -72,12 +85,45 @@ class AircraftTracker {
         return Number.isFinite(spacing) && spacing > 0 ? spacing * 1000 : 5000;
     }
 
+    // Map center/zoom from /api/config, falling back to the built-in defaults
+    // for values Leaflet/MapLibre cannot accept. MapLibre's LngLat throws for
+    // a latitude outside -90..90, which would abort initMap and leave the page
+    // dead (no polling, no markers). The add-on schema bounds these, but a
+    // standalone run can supply any value through the environment.
+    mapViewFromConfig() {
+        const defaults = { lat: 54.7023, lon: -3.2765, zoom: 8 };
+        const number = (value) => (
+            value === null || value === undefined || value === '' ? NaN : Number(value)
+        );
+        const lat = number(this.config.map_center_lat);
+        const lon = number(this.config.map_center_lon);
+        const zoom = number(this.config.map_zoom);
+        const view = { lat: defaults.lat, lon: defaults.lon, zoom: defaults.zoom };
+        if (Number.isFinite(lat) && lat >= -90 && lat <= 90) {
+            view.lat = lat;
+        } else {
+            console.warn('Invalid map_center_lat ' + JSON.stringify(this.config.map_center_lat)
+                + '; using ' + defaults.lat);
+        }
+        if (Number.isFinite(lon) && lon >= -180 && lon <= 180) {
+            view.lon = lon;
+        } else {
+            console.warn('Invalid map_center_lon ' + JSON.stringify(this.config.map_center_lon)
+                + '; using ' + defaults.lon);
+        }
+        if (Number.isFinite(zoom) && zoom >= 1 && zoom <= 18) {
+            view.zoom = Math.round(zoom);
+        } else {
+            console.warn('Invalid map_zoom ' + JSON.stringify(this.config.map_zoom)
+                + '; using ' + defaults.zoom);
+        }
+        return view;
+    }
+
     initMap() {
         // Initialize map with configured center and zoom
-        this.map = L.map('map').setView(
-            [this.config.map_center_lat, this.config.map_center_lon], 
-            this.config.map_zoom
-        );
+        const view = this.mapViewFromConfig();
+        this.map = L.map('map').setView([view.lat, view.lon], view.zoom);
 
         // Available base map providers. Carto is used by default because
         // OpenStreetMap's public tile servers reject (HTTP 403) traffic from
@@ -231,10 +277,8 @@ class AircraftTracker {
 
         // Center map button; also resumes auto-centering after a manual pan
         document.getElementById('center-map').addEventListener('click', () => {
-            this.map.setView(
-                [this.config.map_center_lat, this.config.map_center_lon], 
-                this.config.map_zoom
-            );
+            const view = this.mapViewFromConfig();
+            this.map.setView([view.lat, view.lon], view.zoom);
             this.userMovedMap = false;
         });
 
@@ -301,8 +345,13 @@ class AircraftTracker {
                 // after the first good poll, and again after a stale spell,
                 // which removed every marker and trail.
                 if (aircraftData.stale) {
+                    // A stale spell is a data gap, not a single missing poll:
+                    // start the recorded paths over when the feed returns.
+                    this.clearTrails();
                     this.trailsLoaded = false;
-                } else if (this.showHistory && !this.trailsLoaded) {
+                } else if (this.showHistory && !this.trailsLoaded
+                           && !this.trailsPending
+                           && this.aircraftMarkers.size > 0) {
                     this.loadTrails();
                 }
             } catch (error) {
@@ -332,33 +381,47 @@ class AircraftTracker {
     // Draw each aircraft's path so far, as recorded by the add-on, so trails
     // show where aircraft have been rather than only since the page opened.
     async loadTrails() {
-        this.trailsLoaded = true;
-        let data;
+        // One request at a time. Without this, every poll (and every Trails
+        // click) starts another fetch while a slow /api/trails response is
+        // still on the wire, stacking multi-MB requests on the add-on.
+        if (this.trailsPending) return;
+        this.trailsPending = true;
         try {
-            data = await this.fetchAPI('trails');
-        } catch (error) {
-            console.warn('Could not load trails:', error);
-            this.trailsLoaded = false;  // try again on the next poll
-            return;
+            let data;
+            try {
+                data = await this.fetchAPI('trails');
+            } catch (error) {
+                console.warn('Could not load trails:', error);
+                this.trailsLoaded = false;  // try again on the next poll
+                return;
+            }
+            if (!this.showHistory) return;
+            if (!data || typeof data.trails !== 'object' || data.trails === null) return;
+            // With no markers there is nothing to attach the paths to: the first
+            // poll may have had no aircraft, or Trails was clicked before it. Do
+            // not latch, so the next poll with aircraft requests them again.
+            if (this.aircraftMarkers.size === 0) return;
+            Object.entries(data.trails).forEach(([hex, path]) => {
+                const marker = this.aircraftMarkers.get(hex);
+                if (!marker || !Array.isArray(path)) return;
+                const points = path.filter(p => Array.isArray(p) && p.length === 2
+                    && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+                if (points.length < 2) return;
+                // Keep any live points newer than the recorded path's end
+                const current = marker.getLatLng();
+                const last = points[points.length - 1];
+                if (last[0] !== current.lat || last[1] !== current.lng) points.push([current.lat, current.lng]);
+                this.trailPoints.set(hex, points.slice(-this.maxTrailPoints));
+                this.trailLastAdd.set(hex, performance.now());
+                const old = this.trailLines.get(hex);
+                if (old) this.map.removeLayer(old);
+                this.trailLines.delete(hex);
+                this.updateTrail(hex, [current.lat, current.lng], this.getAircraftColor(marker.aircraft));
+            });
+            this.trailsLoaded = true;
+        } finally {
+            this.trailsPending = false;
         }
-        if (!this.showHistory || !data || typeof data.trails !== 'object' || data.trails === null) return;
-        Object.entries(data.trails).forEach(([hex, path]) => {
-            const marker = this.aircraftMarkers.get(hex);
-            if (!marker || !Array.isArray(path)) return;
-            const points = path.filter(p => Array.isArray(p) && p.length === 2
-                && Number.isFinite(p[0]) && Number.isFinite(p[1]));
-            if (points.length < 2) return;
-            // Keep any live points newer than the recorded path's end
-            const current = marker.getLatLng();
-            const last = points[points.length - 1];
-            if (last[0] !== current.lat || last[1] !== current.lng) points.push([current.lat, current.lng]);
-            this.trailPoints.set(hex, points.slice(-this.maxTrailPoints));
-            this.trailLastAdd.set(hex, Date.now());
-            const old = this.trailLines.get(hex);
-            if (old) this.map.removeLayer(old);
-            this.trailLines.delete(hex);
-            this.updateTrail(hex, [current.lat, current.lng], this.getAircraftColor(marker.aircraft));
-        });
     }
 
     // Normalise one aircraft.json record. Returns null for records without
@@ -422,6 +485,19 @@ class AircraftTracker {
 
         this.autoCenterOnAircraft(currentAircraft);
         this.updateAircraftList(currentAircraft);
+        this.pruneTrailState();
+    }
+
+    // Drop trail state kept for aircraft that have been gone long enough that
+    // the add-on has expired their recorded path too (TRAIL_EXPIRE, 300 s).
+    // Without this the retained maps would grow with every one-off hex.
+    pruneTrailState(now = performance.now()) {
+        for (const [hex, goneAt] of this.trailGone) {
+            if (now - goneAt <= this.trailRetainMs) continue;
+            this.trailGone.delete(hex);
+            this.trailPoints.delete(hex);
+            this.trailLastAdd.delete(hex);
+        }
     }
 
     autoCenterOnAircraft(aircraft) {
@@ -482,6 +558,10 @@ class AircraftTracker {
             if (marker) this.removeAircraft(hex);
             return;
         }
+
+        // A position is back: any trail kept from before the marker was
+        // dropped continues from where it left off (removeAircraft keeps it).
+        this.trailGone.delete(hex);
 
         const position = [aircraft.lat, aircraft.lon];
         const iconSize = this.getAircraftIconSize(aircraft);
@@ -551,7 +631,10 @@ class AircraftTracker {
         // Append only actual movement, sampled at the add-on's rate. A point
         // per poll would fill the 720-point buffer in 12 minutes instead of
         // an hour, shortening the trail the README promises.
-        const now = Date.now();
+        // performance.now() is monotonic: a wall-clock step (NTP, resume from
+        // suspend) must not leave these timestamps in the future, which would
+        // sample out every new position until the clock caught up.
+        const now = performance.now();
         const last = points[points.length - 1];
         const moved = !last || last[0] !== position[0] || last[1] !== position[1];
         let appended = false;
@@ -595,8 +678,11 @@ class AircraftTracker {
             this.map.removeLayer(line);
             this.trailLines.delete(hex);
         }
-        this.trailPoints.delete(hex);
-        this.trailLastAdd.delete(hex);
+        // Keep trailPoints/trailLastAdd: the add-on still holds this aircraft's
+        // recorded path, and one poll without lat/lon (or one poll that omits
+        // the aircraft) must not erase it. pruneTrailState drops it once the
+        // aircraft has been gone long enough for the add-on to expire it.
+        this.trailGone.set(hex, performance.now());
     }
 
     clearTrails() {
@@ -604,6 +690,10 @@ class AircraftTracker {
         this.trailLines.clear();
         this.trailPoints.clear();
         this.trailLastAdd.clear();
+        this.trailGone.clear();
+        // The paths are gone, so a later Trails-on (or the next poll) must
+        // fetch them again instead of trusting the earlier latch.
+        this.trailsLoaded = false;
     }
 
     getAircraftColor(aircraft) {

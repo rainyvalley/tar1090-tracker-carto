@@ -2,10 +2,16 @@
 
 import json
 import logging
+import os
+import subprocess
+import sys
 
 import pytest
 
 import app
+
+APP_DIR = os.path.abspath(os.path.join(
+    os.path.dirname(__file__), '..', 'tar1090', 'rootfs', 'app'))
 
 
 @pytest.fixture
@@ -117,7 +123,48 @@ def test_secret_default_not_masked_when_unset(monkeypatch, options_file):
     monkeypatch.delenv('CARTO_API_KEY', raising=False)
     assert app.get_config_value('carto_api_key', 'unset-marker') == 'unset-marker'
 
+
+def test_credentials_in_tar1090_host_are_masked_in_the_log(monkeypatch, options_file, caplog):
+    """A pasted URL may carry user:password; the log must not echo it."""
+    monkeypatch.setenv('TAR1090_HOST', 'http://user:hunter2@feeder.local')
+    with caplog.at_level(logging.INFO):
+        value = app.get_config_value('tar1090_host', 'default')
+    assert value == 'http://user:hunter2@feeder.local'
+    assert not any('hunter2' in r.getMessage() for r in caplog.records)
+    assert any('http://***@feeder.local' in r.getMessage() for r in caplog.records)
+
 @pytest.mark.parametrize('bad', ['nan', 'inf', '-inf'])
 def test_non_finite_float_falls_back_to_default(monkeypatch, options_file, bad):
     monkeypatch.setenv('MAP_CENTER_LAT', bad)
     assert app.get_config_value('map_center_lat', 54.7, float) == 54.7
+
+
+@pytest.mark.parametrize('value', [-90, 0, 54.7023, 90])
+def test_bounded_float_keeps_values_at_or_inside_the_bounds(value):
+    assert app.bounded_float(value, -90, 90, 54.7023, 'map_center_lat') == value
+
+
+@pytest.mark.parametrize('value', [-90.1, 90.1, 1e9])
+def test_bounded_float_replaces_out_of_range_values(value, caplog):
+    """An out-of-range centre would make MapLibre throw and abort the map."""
+    with caplog.at_level(logging.WARNING):
+        result = app.bounded_float(value, -90, 90, 54.7023, 'map_center_lat')
+    assert result == 54.7023
+    assert any('map_center_lat' in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize('lat,lon', [('95', '200'), ('-90.5', '-180.5')])
+def test_module_config_bounds_an_out_of_range_map_centre(lat, lon):
+    """Import-time config applies the bounds, not only the helper.
+
+    config.yaml's schema is the only bound in the add-on, but a standalone
+    run supplies MAP_CENTER_LAT/LON directly; MapLibre aborts the whole map
+    for a latitude outside -90..90, so the module must fall back at import.
+    """
+    env = dict(os.environ, MAP_CENTER_LAT=lat, MAP_CENTER_LON=lon)
+    result = subprocess.run(
+        [sys.executable, '-c',
+         'import app; print(app.MAP_CENTER_LAT, app.MAP_CENTER_LON)'],
+        cwd=APP_DIR, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert tuple(result.stdout.split()) == ('54.7023', '-3.2765')

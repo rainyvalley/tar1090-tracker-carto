@@ -77,6 +77,45 @@ def test_simple_start_resolves_relative_tls_paths(tmp_path):
         str(ROOT / 'certs/tracker.crt'), str(ROOT / 'certs/tracker.key')]
 
 
+def test_simple_start_works_through_a_symlink(tmp_path):
+    """A symlink in ~/bin must still find the checkout's app directory.
+
+    `cd "$(dirname "$0")/..."` followed the symlink's directory instead of its
+    target, so the script exited 1 before starting the app.
+    """
+    link = tmp_path / 'simple-start'
+    link.symlink_to(ROOT / 'simple-start.sh')
+    stub_dir = tmp_path / 'bin'
+    stub_dir.mkdir()
+    stub = stub_dir / 'python3'
+    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD"\n')
+    stub.chmod(0o755)
+    env = dict(os.environ)
+    env.update(PATH=f'{stub_dir}{os.pathsep}{env.get("PATH", "")}')
+    result = subprocess.run([str(link)], cwd=str(tmp_path), env=env,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines()[-1] == str(ROOT / 'tar1090' / 'rootfs' / 'app')
+
+
+def test_simple_start_rejects_a_non_numeric_web_port(tmp_path):
+    env = dict(os.environ)
+    env.update(WEB_PORT='not-a-port')
+    result = subprocess.run([str(ROOT / 'simple-start.sh')], cwd=ROOT,
+                            env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert 'WEB_PORT must be a number' in result.stderr
+
+
+def test_simple_start_rejects_an_out_of_range_web_port(tmp_path):
+    for bad in ('0', '65536', '999999'):
+        env = dict(os.environ)
+        env.update(WEB_PORT=bad)
+        result = subprocess.run([str(ROOT / 'simple-start.sh')], cwd=ROOT,
+                                env=env, capture_output=True, text=True)
+        assert result.returncode == 1, bad
+        assert 'WEB_PORT must be between 1 and 65535' in result.stderr, bad
+
+
 @pytest.mark.skipif(not shutil.which('openssl'), reason='openssl missing')
 def test_serves_https_with_generated_cert(tmp_path):
     subprocess.run([str(ROOT / 'scripts' / 'make-cert.sh'), str(tmp_path)],
@@ -102,7 +141,8 @@ def test_serves_https_with_generated_cert(tmp_path):
     else:
         pytest.fail('HTTPS server never answered')
     # a plain HTTP request to the TLS port must not be served
-    with pytest.raises(Exception):
+    with pytest.raises((ConnectionResetError, ConnectionAbortedError,
+                        http.client.RemoteDisconnected, ssl.SSLError)):
         urllib.request.urlopen(f'http://127.0.0.1:{port}/ping', timeout=3)
 
 
@@ -144,8 +184,15 @@ def test_refuses_connections_over_the_cap_and_recovers(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which('openssl'), reason='openssl missing')
-def test_one_connection_serves_several_requests(tmp_path):
-    """EFF-4: HTTP/1.1 keep-alive means one TLS handshake for many polls."""
+def test_each_connection_serves_one_request_and_closes(tmp_path):
+    """The stdlib WSGI handler is HTTP/1.0 with no keep-alive.
+
+    A previous version asserted `conn.sock is sock`, which was vacuously true:
+    the HTTP/1.0 response had already closed the socket, so both were None.
+    http.client then transparently reconnected for the second request. The
+    real contract is one request per connection, so every poll pays a fresh
+    TCP/TLS handshake.
+    """
     cert, key = _make_cert(tmp_path)
     port = _free_port()
     server = app.make_tls_server(app.app, '127.0.0.1', port, cert, key)
@@ -158,19 +205,82 @@ def test_one_connection_serves_several_requests(tmp_path):
         conn.request('GET', '/ping')
         first = conn.getresponse()
         assert first.status == 200
+        assert first.version == 10  # HTTP/1.0
         assert first.read() == b'pong'
-        sock = conn.sock
+        # The server closed after one response; http.client drops the socket.
+        assert conn.sock is None
+        # A second poll still works, but on a new connection.
         conn.request('GET', '/api/health')
         second = conn.getresponse()
         assert second.status == 200
         assert json.loads(second.read())['status'] in ('healthy', 'degraded')
-        # Same socket: the second request reused the TLS session.
-        assert conn.sock is sock
+        assert second.version == 10
     finally:
         conn.close()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.skipif(not shutil.which('openssl'), reason='openssl missing')
+def test_trickling_client_is_closed_at_the_connection_budget(tmp_path):
+    """A byte trickle must not hold a slot past the absolute budget.
+
+    settimeout(10) is per recv, so without an absolute deadline a client that
+    sends one byte every few seconds keeps its slot and thread forever; with
+    max_connections taken, every real client is then refused.
+    """
+    cert, key = _make_cert(tmp_path)
+    port = _free_port()
+    budget = 1.0
+    server = app.make_tls_server(app.app, '127.0.0.1', port, cert, key,
+                                 max_connections=1, connection_budget=budget)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    ctx = ssl.create_default_context(cafile=cert)
+    ctx.check_hostname = False
+    tls = ctx.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=5),
+                          server_hostname='localhost')
+    stop = threading.Event()
+
+    def trickle():
+        try:
+            # A partial request line: the handler blocks in readline waiting
+            # for the newline, and each byte resets the 10 s per-recv timeout.
+            tls.sendall(b'GET /ping HTT')
+            while not stop.wait(0.2):
+                tls.send(b'T')
+        except OSError:
+            pass
+
+    trickler = threading.Thread(target=trickle, daemon=True)
+    trickler.start()
+    try:
+        assert _wait_until(lambda: server.connection_slots._value == 0, timeout=2), \
+            'the trickling connection never took the only slot'
+        assert _wait_until(lambda: server.connection_slots._value == 1,
+                           timeout=budget + 4), \
+            'the trickling connection outlived the absolute connection budget'
+        # The freed slot serves a real client again.
+        with urllib.request.urlopen(f'https://localhost:{port}/ping',
+                                    context=ctx, timeout=5) as resp:
+            assert resp.read() == b'pong'
+    finally:
+        stop.set()
+        try:
+            tls.close()
+        except OSError:
+            pass
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_generated_tls_private_key_is_gitignored():
+    """make-cert.sh writes into the checkout; its key must not be committable."""
+    patterns = {line.strip() for line in (ROOT / '.gitignore').read_text().splitlines()}
+    assert 'certs/' in patterns
+    assert '*.key' in patterns
 
 
 def test_tls_start_failure_exits_one_without_plain_http(tmp_path):

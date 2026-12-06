@@ -8,7 +8,7 @@ It is a fork of [`random-robbie/tar1090-tracker`](https://github.com/random-robb
 
 - **Live map.** Aircraft move on a Leaflet map. Click one to see callsign, altitude, speed and track.
 - **FlightAware link.** The popup has a **View on FlightAware** link. It uses the registration if known, else the callsign.
-- **Trails.** The **Trails** button draws the path each aircraft has flown. The add-on records up to an hour per aircraft (720 points, sampled every 5 seconds), and the browser keeps the same window as it moves. Your choice is remembered in the browser.
+- **Trails.** The **Trails** button draws the path each aircraft has flown. The add-on keeps the last 720 points per aircraft, sampled at your update interval but no faster than every 5 seconds (about an hour at the default 1 s interval), and the browser keeps the same window as it moves. Your choice is remembered in the browser.
 - **Base maps.** Carto Light, Carto Dark (default), Carto Voyager and Esri Satellite. Pick the default with `map_provider`, or switch in the map's dropdown.
 - **Sidebar panel.** The add-on opens inside Home Assistant through ingress.
 
@@ -45,9 +45,9 @@ It is a fork of [`random-robbie/tar1090-tracker`](https://github.com/random-robb
 
 ## Run without Home Assistant
 
-You need Python 3 with Flask and Requests. Waitress is recommended.
+You need Python 3 with Flask and Requests.
 
-1. Install the packages. On Alpine: `apk add --no-cache python3 py3-flask py3-requests py3-waitress`. Elsewhere: `pip install flask requests waitress`.
+1. Install the packages. On Alpine: `apk add --no-cache python3 py3-flask py3-requests`. Elsewhere: `pip install flask requests`.
 2. Start it:
    ```bash
    git clone https://github.com/rainyvalley/tar1090-tracker-carto.git

@@ -9,6 +9,7 @@ tests fail on any missing key rather than trusting review.
 
 import os
 import re
+import subprocess
 
 import pytest
 
@@ -132,3 +133,68 @@ def test_map_defaults_agree_across_entry_points(option):
     assert config_default == app_default == standalone == js_default, (
         f'{option}: config={config_default}, app={app_default}, '
         f'simple-start={standalone}, script.js={js_default}')
+
+
+def test_map_center_schema_bounds_lat_and_lon():
+    """The Supervisor must refuse a centre MapLibre would reject at runtime."""
+    schema = config_schema()
+    assert schema['map_center_lat'] == 'float(-90,90)'
+    assert schema['map_center_lon'] == 'float(-180,180)'
+
+
+def _run_run_sh(tmp_path, options_json, fake_jq=False):
+    """Run a redirected copy of run.sh with bashio and su-exec stubs.
+
+    /data/options.json and /app are rewritten to the temp directory; bashio's
+    functions come from BASH_ENV and su-exec is a stub, so nothing outside the
+    test is touched.
+    """
+    options = tmp_path / 'options.json'
+    options.write_text(options_json)
+    body = read(RUN_SH)
+    assert 'CONFIG_PATH=/data/options.json' in body
+    body = body.replace('CONFIG_PATH=/data/options.json', f'CONFIG_PATH={options}')
+    body = body.replace('cd /app ||', f'cd {tmp_path} ||')
+    script = tmp_path / 'run.sh'
+    script.write_text(body)
+
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    su = bin_dir / 'su-exec'
+    su.write_text('#!/bin/sh\nprintf "SU-EXEC:%s|%s|%s\\n" '
+                  '"$TAR1090_HOST" "$TAR1090_PORT" "$MAP_PROVIDER"\n')
+    su.chmod(0o755)
+    if fake_jq:
+        jq = bin_dir / 'jq'
+        jq.write_text('#!/bin/sh\nexit 1\n')
+        jq.chmod(0o755)
+
+    stub = tmp_path / 'bashio.sh'
+    stub.write_text('bashio::exit.nok() { echo "NOK: $*" >&2; exit "${2:-1}"; }\n'
+                    'bashio::log.info() { echo "INFO: $*"; }\n')
+    env = dict(os.environ)
+    env['PATH'] = f'{bin_dir}{os.pathsep}{env.get("PATH", "")}'
+    env['BASH_ENV'] = str(stub)
+    return subprocess.run(['bash', str(script)], cwd=str(tmp_path), env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_run_sh_stops_when_jq_fails(tmp_path):
+    """A failed jq must stop start-up with a message, not export empty values.
+
+    The old `< <(jq ...)` form discarded jq's exit status, so a broken options
+    file or a missing jq could leave every option empty while the app started.
+    """
+    result = _run_run_sh(tmp_path, '{"tar1090_host": "x"}', fake_jq=True)
+    assert result.returncode != 0
+    assert 'Failed to parse options' in result.stderr
+    assert 'SU-EXEC' not in result.stdout
+
+
+def test_run_sh_exports_options_read_from_a_here_string(tmp_path):
+    """The captured jq line still splits on 0x1f, including empty fields."""
+    result = _run_run_sh(
+        tmp_path,
+        '{"tar1090_host": "", "tar1090_port": 8080, "map_provider": "carto_dark"}')
+    assert result.returncode == 0, result.stderr
+    assert 'SU-EXEC:|8080|carto_dark' in result.stdout

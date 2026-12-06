@@ -35,8 +35,12 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Check version deliverability
-        # Tag pushes are checked against the tag; other runs use push mode.
-        run: python3 .github/scripts/check_version.py
+        # Always check the requested tag, including a manual dispatch: the
+        # workflow only runs for a tag. Passing it explicitly avoids relying
+        # on the GITHUB_* event variables, which cannot be overridden.
+        env:
+          RELEASE_TAG: v${{ steps.get_version.outputs.VERSION }}
+        run: python3 .github/scripts/check_version.py --tag "$RELEASE_TAG"
 
       - name: Extract changelog for this version
         env:

@@ -50,6 +50,21 @@ def test_resolve_treats_absolute_paths_as_static_root(tmp_path):
         str(tmp_path / 'vendor' / 'leaflet.js')
 
 
+def test_resolve_rejects_references_that_escape_the_static_root(tmp_path):
+    for ref in ('../secrets.txt', '../../etc/passwd', 'vendor/../../x.js'):
+        assert check_html_refs.resolve(ref, str(tmp_path)) is None, ref
+
+
+def test_find_missing_reports_an_escaping_reference(tmp_path):
+    """A file that exists outside the root must not count as resolved."""
+    site = tmp_path / 'site'
+    site.mkdir()
+    (tmp_path / 'outside.css').write_text('', encoding='utf-8')
+    missing = check_html_refs.find_missing('<link href="../outside.css">', str(site))
+    assert len(missing) == 1
+    assert missing[0][0] == '../outside.css'
+
+
 def test_find_missing_reports_only_absent_files(tmp_path):
     (tmp_path / 'present.css').write_text('', encoding='utf-8')
     html = ('<link href="present.css"><script src="missing.js"></script>'

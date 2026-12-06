@@ -18,10 +18,37 @@ NODE = pytest.mark.skipif(shutil.which('node') is None, reason='node not install
 
 def _method(src, name):
     """Extract an AircraftTracker method as a standalone function expression."""
-    pattern = re.compile(rf'    {re.escape(name)}\([^)]*\) \{{.*?\n    \}}\n', re.S)
+    pattern = re.compile(
+        rf'    (async )?{re.escape(name)}\(.*?\) \{{.*?\n    \}}\n', re.S)
     match = pattern.search(src)
     assert match, f'{name} not found in script.js'
-    return 'function ' + match.group(0).strip()[len(name):]
+    body = match.group(0).strip()
+    if match.group(1):
+        body = body[len('async '):]
+    body = body[len(name):]
+    prefix = 'async function ' if match.group(1) else 'function '
+    return prefix + body
+
+
+def test_the_validated_view_is_used_for_both_map_centre_paths():
+    """initMap and Center Map must go through mapViewFromConfig.
+
+    The helper's unit test stays green if the call sites go back to
+    this.config.map_center_lat, which would let an out-of-range latitude
+    reach MapLibre and abort the page before any polling starts.
+    """
+    src = SCRIPT.read_text()
+    init_map = _method(src, 'initMap')
+    assert 'this.mapViewFromConfig()' in init_map
+    assert 'this.config.map_center_lat' not in init_map
+    # initMap plus the Center Map button handler.
+    assert src.count('this.mapViewFromConfig()') == 2
+
+
+def test_update_aircraft_prunes_retained_trail_state():
+    """pruneTrailState must run from the poll path, or the maps grow forever."""
+    update = _method(SCRIPT.read_text(), 'updateAircraft')
+    assert 'this.pruneTrailState()' in update
 
 
 def _harness(extra, *methods):
@@ -134,7 +161,7 @@ def test_update_trail_appends_and_redraws_incrementally():
         '''
 const events = [];
 let fakeNow = 1000000;
-Date.now = () => fakeNow;
+performance.now = () => fakeNow;
 h.trailPoints = new Map();
 h.trailLines = new Map();
 h.trailLastAdd = new Map();
@@ -182,7 +209,57 @@ console.log(JSON.stringify({
 
 
 @NODE
+def test_trail_sampling_survives_a_backward_wall_clock_step():
+    """Trail timing must use a monotonic clock, not Date.now.
+
+    A backwards wall-clock step (NTP, VM resume, manual set) used to leave
+    trailLastAdd in the future, so every new position was sampled out until
+    the clock caught up and the trail stopped growing.
+    """
+    js = _harness(
+        '''
+let mono = 1000000;
+let wall = 5000000;
+performance.now = () => mono;
+Date.now = () => wall;  // wall clock that can jump backwards
+h.trailPoints = new Map();
+h.trailLines = new Map();
+h.trailLastAdd = new Map();
+h.maxTrailPoints = 720;
+h.trailMinSpacingMs = 5000;
+h.map = {removeLayer() {}};
+global.L = {polyline(points, options) {
+  return {points: points.slice(), options: options || {}, addTo() { return this; },
+    addLatLng(p) { this.points.push(p); },
+    setLatLngs(p) { this.points = p.slice(); },
+    setStyle(style) { this.options.color = style.color; }};
+}};
+h.updateTrail('abc123', [1, 1], 'red');
+wall -= 600000;   // clock step backwards
+mono += 5000;     // monotonic time still advances
+h.updateTrail('abc123', [2, 2], 'red');
+mono += 5000;
+h.updateTrail('abc123', [3, 3], 'red');
+console.log(JSON.stringify({
+  points: h.trailPoints.get('abc123'),
+  last: h.trailLastAdd.get('abc123')
+}));
+''',
+        'updateTrail')
+    result = _run(js)
+    assert result['points'] == [[1, 1], [2, 2], [3, 3]]
+    assert result['last'] == 1010000
+
+
+@NODE
 def test_removing_an_aircraft_and_clearing_trails_drops_sampling_state():
+    """Corrected contract: dropping a marker keeps the recorded trail.
+
+    removeAircraft hides the marker and its line, but the add-on still holds
+    the path, so one positionless poll (or one poll that omits the aircraft)
+    must not erase it. clearTrails is the explicit wipe (Trails toggled off or
+    a stale spell).
+    """
     js = _harness(
         '''
 const removed = [];
@@ -191,29 +268,204 @@ h.aircraftMarkers = new Map([['abc123', {}]]);
 h.trailLines = new Map([['abc123', {}]]);
 h.trailPoints = new Map([['abc123', [[1, 1]]]]);
 h.trailLastAdd = new Map([['abc123', 5]]);
+h.trailGone = new Map();
 h.removeAircraft('abc123');
 const afterRemove = {
   markers: h.aircraftMarkers.size, lines: h.trailLines.size,
-  points: h.trailPoints.size, last: h.trailLastAdd.size
+  points: h.trailPoints.size, last: h.trailLastAdd.size,
+  gone: h.trailGone.size
 };
 h.trailLines = new Map([['def456', {}]]);
 h.trailPoints = new Map([['def456', [[2, 2]]]]);
 h.trailLastAdd = new Map([['def456', 6]]);
+h.trailGone = new Map([['def456', 7]]);
+h.trailsLoaded = true;
 h.clearTrails();
 console.log(JSON.stringify({
   removed: removed.length,
   afterRemove,
   afterClear: {
     lines: h.trailLines.size, points: h.trailPoints.size,
-    last: h.trailLastAdd.size
+    last: h.trailLastAdd.size, gone: h.trailGone.size,
+    loaded: h.trailsLoaded
   }
 }));
 ''',
         'removeAircraft', 'clearTrails')
     assert _run(js) == {
         'removed': 3,
-        'afterRemove': {'markers': 0, 'lines': 0, 'points': 0, 'last': 0},
-        'afterClear': {'lines': 0, 'points': 0, 'last': 0},
+        'afterRemove': {'markers': 0, 'lines': 0, 'points': 1, 'last': 1,
+                        'gone': 1},
+        'afterClear': {'lines': 0, 'points': 0, 'last': 0, 'gone': 0,
+                       'loaded': False},
+    }
+
+
+@NODE
+def test_positionless_poll_keeps_the_recorded_trail():
+    """A poll without lat/lon hides the marker but must not erase history."""
+    js = _harness(
+        '''
+h.map = {removeLayer() {}};
+h.aircraftMarkers = new Map([['abc123', {}]]);
+h.trailLines = new Map([['abc123', {}]]);
+h.trailPoints = new Map([['abc123', [[1, 1]]]]);
+h.trailLastAdd = new Map([['abc123', 5]]);
+h.trailGone = new Map();
+h.updateAircraftMarker({hex: 'abc123', lat: null, lon: null});
+console.log(JSON.stringify({
+  markers: h.aircraftMarkers.size,
+  lines: h.trailLines.size,
+  points: h.trailPoints.get('abc123'),
+  last: h.trailLastAdd.get('abc123'),
+  gone: h.trailGone.has('abc123')
+}));
+''',
+        'updateAircraftMarker', 'removeAircraft')
+    assert _run(js) == {
+        'markers': 0,
+        'lines': 0,
+        'points': [[1, 1]],
+        'last': 5,
+        'gone': True,
+    }
+
+
+@NODE
+def test_gone_trail_state_is_pruned_after_the_retention_window():
+    """Keeping trails across dropouts must not grow the maps without bound."""
+    js = _harness(
+        '''
+h.trailPoints = new Map([['abc123', [[1, 1]]], ['def456', [[2, 2]]]]);
+h.trailLastAdd = new Map([['abc123', 5], ['def456', 6]]);
+h.trailGone = new Map([['abc123', 1000], ['def456', 9000]]);
+h.trailRetainMs = 5000;
+h.pruneTrailState(7000);
+console.log(JSON.stringify({
+  points: [...h.trailPoints.keys()],
+  last: [...h.trailLastAdd.keys()],
+  gone: [...h.trailGone.keys()]
+}));
+''',
+        'pruneTrailState')
+    assert _run(js) == {
+        'points': ['def456'], 'last': ['def456'], 'gone': ['def456'],
+    }
+
+
+@NODE
+def test_load_trails_retries_until_markers_exist():
+    """An empty first poll or an early Trails click must not latch."""
+
+    js = _harness(
+        '''
+h.showHistory = true;
+h.trailsLoaded = false;
+h.aircraftMarkers = new Map();
+h.fetchAPI = async () => ({trails: {abc123: [[1, 1], [2, 2]]}});
+(async () => {
+  await h.loadTrails();
+  const before = h.trailsLoaded;
+  h.trailPoints = new Map();
+  h.trailLastAdd = new Map();
+  h.trailLines = new Map();
+  h.maxTrailPoints = 720;
+  h.map = {removeLayer() {}};
+  h.getAircraftColor = () => 'red';
+  h.updateTrail = () => {};
+  h.aircraftMarkers = new Map([['abc123', {
+    getLatLng: () => ({lat: 2, lng: 2}), aircraft: {altitude: 1000}
+  }]]);
+  await h.loadTrails();
+  console.log(JSON.stringify({
+    before,
+    after: h.trailsLoaded,
+    points: h.trailPoints.get('abc123')
+  }));
+})();
+''',
+        'loadTrails')
+    assert _run(js) == {
+        'before': False,
+        'after': True,
+        'points': [[1, 1], [2, 2]],
+    }
+
+
+@NODE
+def test_load_trails_is_not_stacked_by_concurrent_polls():
+    """A slow /api/trails must not be requested again on every poll.
+
+    Before trailing requests were guarded, a fetch pending longer than one
+    update interval saw a new /api/trails request each poll (and on every
+    Trails click), stacking multi-MB responses on the add-on. The in-flight
+    latch is cleared when the request finishes, so later polls fetch again.
+    """
+    js = _harness(
+        '''
+h.showHistory = true;
+h.trailsLoaded = false;
+h.trailsPending = false;
+h.aircraftMarkers = new Map([['abc123', {
+  getLatLng: () => ({lat: 1, lng: 1}), aircraft: {altitude: 1000}
+}]]);
+h.trailPoints = new Map();
+h.trailLastAdd = new Map();
+h.trailLines = new Map();
+h.maxTrailPoints = 720;
+h.map = {removeLayer() {}};
+h.getAircraftColor = () => 'red';
+h.updateTrail = () => {};
+let calls = 0;
+let release;
+h.fetchAPI = () => {
+  calls += 1;
+  if (calls === 1) {
+    return new Promise((resolve) => { release = () => resolve({trails: {}}); });
+  }
+  return Promise.resolve({trails: {}});
+};
+(async () => {
+  const first = h.loadTrails();
+  // Polls and Trails clicks landing while that first fetch is still pending.
+  await h.loadTrails();
+  await h.loadTrails();
+  const inFlight = calls;
+  release();
+  await first;
+  const afterPending = h.trailsPending;
+  await h.loadTrails();  // the latch cleared: fetching is allowed again
+  console.log(JSON.stringify({
+    inFlight, total: calls, afterPending, latched: h.trailsLoaded
+  }));
+})();
+''',
+        'loadTrails')
+    assert _run(js) == {
+        'inFlight': 1,
+        'total': 2,
+        'afterPending': False,
+        'latched': True,
+    }
+
+
+@NODE
+def test_map_view_falls_back_for_out_of_range_config():
+    """An out-of-range latitude must not abort initMap (MapLibre throws)."""
+    js = _harness(
+        '''
+const good = h.mapViewFromConfig.call({config: {
+  map_center_lat: 51.5, map_center_lon: -0.12, map_zoom: 7}});
+const bad = h.mapViewFromConfig.call({config: {
+  map_center_lat: 95, map_center_lon: 200, map_zoom: 99}});
+const missing = h.mapViewFromConfig.call({config: {}});
+console.log(JSON.stringify({good, bad, missing}));
+''',
+        'mapViewFromConfig')
+    assert _run(js) == {
+        'good': {'lat': 51.5, 'lon': -0.12, 'zoom': 7},
+        'bad': {'lat': 54.7023, 'lon': -3.2765, 'zoom': 8},
+        'missing': {'lat': 54.7023, 'lon': -3.2765, 'zoom': 8},
     }
 
 

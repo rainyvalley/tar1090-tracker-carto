@@ -20,6 +20,7 @@ build_from = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_from)
 
 REPO_ROOT = build_from.REPO_ROOT
+CONFIG_YAML = os.path.join(REPO_ROOT, 'tar1090', 'config.yaml')
 BUILD_YAML = os.path.join(REPO_ROOT, 'tar1090', 'build.yaml')
 DOCKERFILE = os.path.join(REPO_ROOT, 'tar1090', 'Dockerfile')
 CI_WORKFLOW = os.path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml')
@@ -101,3 +102,44 @@ def test_ci_derives_build_from_instead_of_hard_coding_it():
     assert 'ghcr.io/home-assistant/' not in workflow
     assert '.github/scripts/build_from.py amd64' in workflow
     assert 'steps.base_image.outputs.BUILD_FROM' in workflow
+
+
+def test_ci_checks_vendor_files_against_sha256sums():
+    """sha256sum -c alone ignores a vendor file missing from SHA256SUMS."""
+    workflow = read(CI_WORKFLOW)
+    assert 'sha256sum -c SHA256SUMS' in workflow
+    assert 'find . -type f ! -name SHA256SUMS ! -name README.md' in workflow
+    assert 'diff -u "$listed" "$present"' in workflow
+
+
+def config_arches():
+    """Read config.yaml's top-level `arch:` list without a YAML parser."""
+    arches = []
+    in_arch = False
+    for raw in read(CONFIG_YAML).splitlines():
+        line = raw.split('#', 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            in_arch = line.strip() == 'arch:'
+            continue
+        if in_arch:
+            item = line.strip()
+            if item.startswith('- '):
+                arches.append(item[2:].strip())
+            else:
+                in_arch = False
+    return arches
+
+
+def test_every_config_arch_has_a_pinned_build_from_entry():
+    """CI builds only amd64, so the declared five-arch matrix needs its own check.
+
+    config.yaml is what the Supervisor uses to pick an arch; a listed arch
+    without a build.yaml entry fails the image build on that platform.
+    """
+    arches = config_arches()
+    assert sorted(arches) == sorted(ARCHES)
+    for arch in arches:
+        image = build_from.build_from(arch)
+        assert PIN_RE.match(image), (arch, image)

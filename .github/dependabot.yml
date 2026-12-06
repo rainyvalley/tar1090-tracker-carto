@@ -16,3 +16,11 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+  # The CI test dependencies. requirements-dev.txt is a fully hashed
+  # pip-compile lock, so a Dependabot PR that changes it must be regenerated
+  # (or verified) with pip-compile before merging; --require-hashes rejects a
+  # hand-edited pin.
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly

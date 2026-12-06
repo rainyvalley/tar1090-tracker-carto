@@ -4,7 +4,8 @@ Home Assistant add-on repository: one add-on (`tar1090/`) that draws a
 [tar1090](https://github.com/wiedehopf/tar1090) ADS-B feed on a Leaflet map
 inside Home Assistant. Fork of `random-robbie/tar1090-tracker` (see README).
 Python/Flask + vanilla JS — no compiled code. pytest suite in `tests/`;
-`ci.yml` runs it plus the repo checks on every push and pull request.
+`ci.yml` runs it plus the repo checks on pushes to `main` and on pull
+requests that touch a non-markdown file (it ignores `**/*.md` and `LICENSE`).
 
 ## Structure
 
@@ -22,7 +23,7 @@ tar1090/CHANGELOG.md                # add-on changelog — full history
 scripts/release.sh                  # the release tool — use it, never hand-bump
 scripts/make-cert.sh                # self-signed certificate for standalone HTTPS
 .github/workflows/ci.yml            # push/PR: pytest, version check, shellcheck, yamllint, image smoke test
-.github/workflows/release.yml       # tag-triggered only: publishes the GitHub Release
+.github/workflows/release.yml       # tag push or manual dispatch: publishes the GitHub Release
 .github/scripts/                    # CI helpers: check_version.py, check_html_refs.py,
                                     # smoke_test.py, build_from.py (reads build.yaml)
 tests/                              # pytest suite (pinned deps: requirements-dev.txt)
@@ -45,9 +46,9 @@ and both changelogs have an `## [Unreleased]` heading.
 
 Order matters — **write the changelog entries first and commit them**, then run
 the script. `release.yml` extracts everything under `## [<version>]` from
-`CHANGELOG.md` and fails the Release job when that is whitespace-only, so an
-empty `## [Unreleased]` plus no summary gives you a successful tag with a failed
-workflow and no Release page. Style: `### Added / Changed / Fixed / Removed /
+`CHANGELOG.md` and fails the Release job when that is whitespace-only, so the
+script refuses to tag when `## [Unreleased]` has no entries and no summary was
+given. Style: `### Added / Changed / Fixed / Removed /
 Technical`, one bold-lead bullet per change, wrapped near 76 columns.
 
 Versioning follows the existing history: **minor** for features (1.2.1 → 1.3.0,

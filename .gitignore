@@ -10,5 +10,12 @@ __pycache__/
 *.swp
 *~
 
+# Local TLS material: the private key must never be committed. make-cert.sh
+# writes tracker.key/tracker.crt here, and the README's standalone HTTPS
+# setup runs it inside the checkout.
+certs/
+*.key
+*.pem
+
 # Local audit reports
 .audit/

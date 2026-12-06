@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.9] - 2026-12-06
+
+Bug-hunt hardening across the feed, servers and release tooling
+
+### Security
+- **Bounded servers.** Plain HTTP now uses the same bounded stdlib server as
+  HTTPS; trickling clients are cut off by an absolute connection budget.
+- **Total fetch deadline.** DNS, connect, headers and body share one deadline,
+  and oversized `read1()` streams stop at the cap.
+- **Proxy/CA isolation.** The poller ignores ambient HTTP(S)_PROXY and CA
+  bundle variables instead of silently rerouting the feed.
+- **Release integrity.** Release files are replaced atomically, an empty
+  Unreleased section is refused, and tag/version equality is checked.
+
+### Changed
+- **Stale detection.** A frozen feed is detected from payload progress, not
+  only wall-clock age; a clock skew alone does not mark it stale.
+- **Trail sampling** uses a monotonic clock, and the documented trail window
+  matches `update_interval`.
+- **Startup** fails with a clear log when `options.json` cannot be read, and
+  `simple-start.sh` works through a symlink and rejects a bad port.
+- **CI/release** covers the declared build matrix, verifies vendored files and
+  pip Dependabot, and documents the real triggers.
+
+### Fixed
+- **Plain-HTTP listener** no longer claims waitress; it is the bounded stdlib
+  server in both modes.
+- **Release script** no longer truncates tracked files before copying.
+- **Changelog links** cover the current sections.
+
 ## [1.3.8] - 2026-11-30
 
 Hardening, bounded responses and one source of truth for shared settings
@@ -413,7 +443,10 @@ Audit release: stale-data detection, Alpine 3.22, optional direct port, UI and r
 - Documentation: [README.md](README.md)
 - Discussions: [GitHub Discussions](https://github.com/rainyvalley/tar1090-tracker-carto/discussions)
 
-[Unreleased]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.6...HEAD
+[Unreleased]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.9...HEAD
+[1.3.9]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.8...v1.3.9
+[1.3.8]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.7...v1.3.8
+[1.3.7]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.6...v1.3.7
 [1.3.6]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.5...v1.3.6
 [1.3.5]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.4...v1.3.5
 [1.3.4]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.3...v1.3.4

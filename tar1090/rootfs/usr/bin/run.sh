@@ -15,13 +15,19 @@ CONFIG_PATH=/data/options.json
 # whitespace, so read would collapse an empty field (e.g. a cleared
 # tar1090_host) and shift every later option into the wrong variable, and
 # @tsv would also double any backslash in a value.
-IFS=$'\x1f' read -r TAR1090_HOST TAR1090_PORT UPDATE_INTERVAL SHOW_HISTORY \
-    MAP_CENTER_LAT MAP_CENTER_LON MAP_ZOOM AUTO_CENTER \
-    MAP_PROVIDER CARTO_API_KEY < <(jq -r '[
+# Capture jq's output first and check its status: in a process substitution
+# (`< <(jq ...)`) a failure is invisible to `read`, so the app would start with
+# empty options. Read the captured line from a here-string instead.
+if ! OPTIONS_ROW=$(jq -r '[
         .tar1090_host, .tar1090_port, .update_interval, .show_history,
         .map_center_lat, .map_center_lon, .map_zoom, .auto_center,
         .map_provider, .carto_api_key
-    ] | map(if . == null then "" else tostring end) | join("\u001f")' "$CONFIG_PATH")
+    ] | map(if . == null then "" else tostring end) | join("\u001f")' "$CONFIG_PATH"); then
+    bashio::exit.nok "Failed to parse options from $CONFIG_PATH"
+fi
+IFS=$'\x1f' read -r TAR1090_HOST TAR1090_PORT UPDATE_INTERVAL SHOW_HISTORY \
+    MAP_CENTER_LAT MAP_CENTER_LON MAP_ZOOM AUTO_CENTER \
+    MAP_PROVIDER CARTO_API_KEY <<< "$OPTIONS_ROW"
 
 bashio::log.info "Starting Tar1090 Aircraft Tracker with Ingress..."
 

@@ -46,8 +46,12 @@ def collect_refs(html):
     return parser.refs
 
 
-def resolve(ref, source=HTML_SOURCE):
-    """Absolute in-tree path for a relative URL, or None when it is skipped."""
+def _candidate(ref, source=HTML_SOURCE):
+    """Normalised path for a relative URL, or None when the ref is skipped.
+
+    No containment check here: callers decide whether a path outside the
+    static root is ignored (resolve) or an error (find_missing).
+    """
     ref = ref.strip().split('#', 1)[0].split('?', 1)[0]
     if not ref:
         return None
@@ -55,19 +59,41 @@ def resolve(ref, source=HTML_SOURCE):
         return None
     if urlsplit(ref).scheme:
         return None
-    return os.path.join(source, *ref.split('/'))
+    # An absolute path is relative to the static root, not the filesystem root.
+    if ref.startswith('/'):
+        ref = ref.lstrip('/')
+    return os.path.normpath(os.path.join(source, *ref.split('/')))
+
+
+def _within(path, source=HTML_SOURCE):
+    """True when path is the static root itself or a descendant of it."""
+    root = os.path.abspath(source)
+    candidate = os.path.abspath(path)
+    return candidate == root or candidate.startswith(root + os.sep)
+
+
+def resolve(ref, source=HTML_SOURCE):
+    """Absolute in-tree path for a relative URL, or None when it is skipped.
+
+    A ref that climbs out of the static root (e.g. ../../etc/passwd) is skipped
+    here and reported as missing by find_missing, never served from outside.
+    """
+    path = _candidate(ref, source)
+    if path is None or not _within(path, source):
+        return None
+    return path
 
 
 def find_missing(html, source=HTML_SOURCE):
-    """Return [(ref, path)] for in-tree references that do not exist."""
+    """Return [(ref, path)] for refs that are absent or escape the root."""
     missing = []
     seen = set()
     for ref in collect_refs(html):
-        path = resolve(ref, source)
+        path = _candidate(ref, source)
         if path is None or path in seen:
             continue
         seen.add(path)
-        if not os.path.isfile(path):
+        if not _within(path, source) or not os.path.isfile(path):
             missing.append((ref, path))
     return missing
 

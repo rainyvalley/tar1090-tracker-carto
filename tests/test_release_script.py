@@ -1,6 +1,7 @@
 """Tests for scripts/release.sh against a throwaway repo with a bare remote."""
 
 import os
+import re
 import shutil
 import subprocess
 
@@ -8,6 +9,9 @@ SCRIPT = os.path.abspath(os.path.join(
     os.path.dirname(__file__), '..', 'scripts', 'release.sh'))
 CHECK_VERSION = os.path.abspath(os.path.join(
     os.path.dirname(__file__), '..', '.github', 'scripts', 'check_version.py'))
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+CHANGELOGS = [os.path.join(REPO_ROOT, name)
+              for name in ('CHANGELOG.md', 'tar1090/CHANGELOG.md')]
 
 CHANGELOG = '# Changelog\n\n## [Unreleased]\n\n### Fixed\n- thing\n\n## [1.0.0] - 2026-01-01\n'
 
@@ -43,6 +47,28 @@ def run_release(work, version, summary=None):
     if summary is not None:
         command.append(summary)
     return subprocess.run(command, cwd=work, capture_output=True, text=True)
+
+
+def test_release_pushes_main_and_tag_to_the_bare_remote(tmp_path):
+    """The release must reach the remote, not only the local checkout.
+
+    Without this, deleting the pushes in release.sh leaves every other test
+    green while HA never sees the release.
+    """
+    work = make_repo(tmp_path)
+    result = run_release(work, '1.0.1', 'Fix things')
+    assert result.returncode == 0, result.stderr
+
+    remote = git(work, 'remote', 'get-url', 'origin').stdout.strip()
+    local_tag = git(work, 'rev-parse', 'v1.0.1').stdout.strip()
+    remote_tag = git(remote, 'rev-parse', 'v1.0.1').stdout.strip()
+    assert remote_tag == local_tag
+
+    local_main = git(work, 'rev-parse', 'main').stdout.strip()
+    remote_main = git(remote, 'rev-parse', 'refs/heads/main').stdout.strip()
+    assert remote_main == local_main
+    remote_config = git(remote, 'show', 'refs/heads/main:tar1090/config.yaml').stdout
+    assert 'version: "1.0.1"' in remote_config
 
 
 def test_summary_backslashes_are_kept_literally(tmp_path):
@@ -115,3 +141,104 @@ def test_compares_tags_numerically(tmp_path):
     result = run_release(work, '1.10.0')
     assert result.returncode == 0, result.stderr
     assert 'version: "1.10.0"' in (work / 'tar1090/config.yaml').read_text()
+
+
+def test_release_replaces_tracked_files_atomically(tmp_path):
+    """Every renamed file gets a new inode.
+
+    A truncate-then-cat (or cp) write keeps the original inode, so a crash or
+    full disk mid-write leaves a tracked file empty or half-written. The fix
+    writes beside the target and renames over it, which only ever swaps in a
+    complete file.
+    """
+    work = make_repo(tmp_path)
+    targets = ['tar1090/config.yaml', 'CHANGELOG.md', 'tar1090/CHANGELOG.md']
+    before = {name: os.stat(work / name).st_ino for name in targets}
+
+    result = run_release(work, '1.0.1', 'Fix things')
+    assert result.returncode == 0, result.stderr
+
+    for name in targets:
+        assert os.stat(work / name).st_ino != before[name], name
+    assert 'version: "1.0.1"' in (work / 'tar1090/config.yaml').read_text()
+
+
+def test_release_leaves_no_temporary_files_behind(tmp_path):
+    """Temp files live beside their target and are renamed or cleaned up."""
+    work = make_repo(tmp_path)
+
+    result = run_release(work, '1.0.1', 'Fix things')
+    assert result.returncode == 0, result.stderr
+
+    leftovers = [
+        p for p in work.rglob('.*')
+        if p.is_file() and p.name not in ('.gitignore',)
+        and '.git' not in p.parts
+    ]
+    assert leftovers == []
+    # The rename left nothing for git to report as untracked.
+    assert git(work, 'status', '--porcelain', '--untracked-files=all').stdout == ''
+
+
+def test_refuses_an_empty_unreleased_section_without_a_summary(tmp_path):
+    """An empty Unreleased plus no summary would tag a release with no notes.
+
+    release.yml fails the Release job when the extracted section is
+    whitespace-only, so the tag would exist with no Release page. The script
+    must refuse before committing or tagging.
+    """
+    empty = '# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n'
+    work = make_repo(tmp_path, changelog=empty)
+
+    result = run_release(work, '1.0.1')
+    assert result.returncode != 0
+    assert 'has no entries under' in result.stdout
+    assert 'version: "1.0.0"' in (work / 'tar1090/config.yaml').read_text()
+    assert 'v1.0.1' not in git(work, 'tag', '--list').stdout
+
+
+def test_an_empty_unreleased_section_is_allowed_with_a_summary(tmp_path):
+    empty = '# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n'
+    work = make_repo(tmp_path, changelog=empty)
+
+    result = run_release(work, '1.0.1', 'Standalone summary')
+    assert result.returncode == 0, result.stderr
+    text = (work / 'CHANGELOG.md').read_text()
+    assert '## [1.0.1]' in text
+    assert 'Standalone summary' in text
+
+
+def _version_key(value):
+    if not re.fullmatch(r'\d+(?:\.\d+)*', value):
+        return None
+    return tuple(int(part) for part in value.split('.'))
+
+
+def _check_link_definitions(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        text = f.read()
+    links = {m.group(1): m.group(2)
+             for m in re.finditer(r'^\[([^\]]+)\]:\s*(\S+)', text, re.M)}
+    headings = [m.group(1)
+                for m in re.finditer(r'^## \[([^\]]+)\]', text, re.M)]
+    versioned = [h for h in headings if _version_key(h)]
+    defined = [v for v in links if _version_key(v)]
+    assert defined, f'{path}: no version link definitions'
+    oldest = min(defined, key=_version_key)
+    missing = [h for h in versioned
+               if _version_key(h) >= _version_key(oldest)
+               and h not in links]
+    assert missing == [], f'{path}: headings without a link definition: {missing}'
+    newest = max(versioned, key=_version_key)
+    assert links['Unreleased'].endswith(f'/compare/v{newest}...HEAD'), (
+        f'{path}: [Unreleased] should compare from v{newest}')
+
+
+def test_changelog_recent_sections_have_link_definitions():
+    """Recent release headings must link, and Unreleased must start at the newest.
+
+    [1.3.7] and [1.3.8] were added without their reference definitions, so they
+    rendered as plain text while [Unreleased] still compared from v1.3.6.
+    """
+    for path in CHANGELOGS:
+        _check_link_definitions(path)

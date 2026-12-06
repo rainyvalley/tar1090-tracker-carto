@@ -1,8 +1,16 @@
 """Tests for app.build_tar1090_url against actual behavior."""
 
 import logging
+import os
+import subprocess
+import sys
+
+import pytest
 
 import app
+
+APP_DIR = os.path.abspath(os.path.join(
+    os.path.dirname(__file__), '..', 'tar1090', 'rootfs', 'app'))
 
 
 def test_bare_ipv4_host():
@@ -65,10 +73,12 @@ def test_ipv6_bracketed_literal():
     assert result == 'http://[2001:db8::1]:8080/data/aircraft.json'
 
 
-def test_invalid_host_falls_back_to_raw_value():
+def test_invalid_host_falls_back_to_raw_value(caplog):
     # Unparseable: used verbatim after the error log, brackets skipped.
-    result = app.build_tar1090_url('not a host!', 8080)
-    assert result.endswith(':8080/data/aircraft.json')
+    with caplog.at_level(logging.ERROR):
+        result = app.build_tar1090_url('not a host!', 8080)
+    assert result == 'http://not a host!:8080/data/aircraft.json'
+    assert 'is not a valid host name or IP address' in caplog.text
 
 
 def test_empty_host_falls_back_to_raw_value():
@@ -113,8 +123,64 @@ def test_https_host_does_not_downgrade_to_http():
     assert app.build_tar1090_url('https://feeder.local:443', 8080).startswith('https://')
 
 
+def test_non_numeric_port_falls_back_to_configured_port(caplog):
+    # SplitResult.port raises ValueError lazily; it must not escape.
+    with caplog.at_level(logging.ERROR):
+        result = app.build_tar1090_url('192.0.2.100:8080abc', 8080)
+    assert result == 'http://192.0.2.100:8080/data/aircraft.json'
+    assert 'invalid or out-of-range port' in caplog.text
+
+
+def test_out_of_range_port_falls_back_to_configured_port(caplog):
+    with caplog.at_level(logging.ERROR):
+        result = app.build_tar1090_url('192.0.2.100:99999', 8080)
+    assert result == 'http://192.0.2.100:8080/data/aircraft.json'
+    assert 'invalid or out-of-range port' in caplog.text
+
+
+@pytest.mark.parametrize('host', ['192.0.2.100:8080abc', '192.0.2.100:99999'])
+def test_import_with_invalid_port_in_host_does_not_crash(host):
+    # The module builds TAR1090_URL at import time, before __main__.
+    env = dict(os.environ, TAR1090_HOST=host)
+    result = subprocess.run(
+        [sys.executable, '-c', 'import app; print(app.TAR1090_URL)'],
+        cwd=APP_DIR, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert 'http://192.0.2.100:8080/data/aircraft.json' in result.stdout
+
+
 def test_unsupported_scheme_falls_back_to_http(caplog):
     with caplog.at_level(logging.ERROR):
         result = app.build_tar1090_url('ftp://feeder.local', 8080)
     assert result == 'http://feeder.local:8080/data/aircraft.json'
     assert "unsupported scheme 'ftp'" in caplog.text
+
+
+def test_credentials_in_host_are_dropped_with_a_warning(caplog):
+    """tar1090 has no basic auth: the credentials never reach the URL."""
+    with caplog.at_level(logging.WARNING):
+        result = app.build_tar1090_url('http://user:hunter2@feeder.local', 8080)
+    assert result == 'http://feeder.local:8080/data/aircraft.json'
+    assert 'credentials' in caplog.text
+    assert 'hunter2' not in caplog.text
+
+
+def test_https_without_port_log_redacts_credentials(caplog):
+    """The port-override warning on the https path must not leak userinfo.
+
+    Every other tar1090_host log line redacts; this branch logged the raw
+    value, so a pasted https URL put the password in the Supervisor log.
+    """
+    with caplog.at_level(logging.WARNING):
+        result = app.build_tar1090_url('https://user:hunter2@feeder.local', 8080)
+    assert result == 'https://feeder.local:443/data/aircraft.json'
+    assert 'using 443 instead of tar1090_port 8080' in caplog.text
+    assert 'hunter2' not in caplog.text
+    assert '***' in caplog.text
+
+
+def test_invalid_host_log_and_fallback_drop_credentials(caplog):
+    with caplog.at_level(logging.ERROR):
+        result = app.build_tar1090_url('http://user:hunter2@bad host!', 8080)
+    assert 'hunter2' not in caplog.text
+    assert 'hunter2' not in result

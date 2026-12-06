@@ -22,6 +22,14 @@ SUMMARY=${2:-}
 CHANGELOGS=(CHANGELOG.md tar1090/CHANGELOG.md)
 FILES=(tar1090/config.yaml "${CHANGELOGS[@]}")
 
+# Temp files are written beside their target and renamed over it, so an
+# interrupted run or a full disk cannot leave a tracked file truncated.
+TEMP_FILES=()
+cleanup_temp() {
+    [ ${#TEMP_FILES[@]} -eq 0 ] || rm -f -- "${TEMP_FILES[@]}"
+}
+trap cleanup_temp EXIT
+
 cd "$(git rev-parse --show-toplevel)"
 
 # Version parsing and comparison live in one place, used by this script, the
@@ -84,20 +92,44 @@ for f in "${CHANGELOGS[@]}"; do
     fi
 done
 
+# The release workflow fails when the extracted section is whitespace-only.
+# Refuse to tag first unless Unreleased has entries or a summary supplies the
+# notes, so a release cannot be pushed with an empty section.
+unreleased_has_entries() {
+    awk '
+        /^## \[Unreleased\]/ { section = 1; next }
+        section && /^## \[/ { section = 0 }
+        section && /[^[:space:]]/ { found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' "$1"
+}
+if [ -z "$SUMMARY" ]; then
+    for f in "${CHANGELOGS[@]}"; do
+        if ! unreleased_has_entries "$f"; then
+            echo "❌ $f has no entries under '## [Unreleased]' and no summary was given."
+            echo "   Add changelog entries (preferred) or pass a summary argument."
+            exit 1
+        fi
+    done
+fi
+
 echo "🚀 Preparing release $VERSION..."
 
-# Update version in config.yaml via a temp file (portable, no .bak)
+# Update version in config.yaml via a temp file beside the target, then rename
+# it into place: the tracked file is never truncated before the new content is
+# complete, and rename within one directory is atomic.
 echo "📝 Updating version in config.yaml..."
-tmp=$(mktemp)
+tmp=$(mktemp "tar1090/.config.yaml.XXXXXX")
+TEMP_FILES+=("$tmp")
 sed "s/^version: \".*\"/version: \"$VERSION\"/" tar1090/config.yaml > "$tmp"
-cat "$tmp" > tar1090/config.yaml
-rm -f "$tmp"
+mv -- "$tmp" tar1090/config.yaml
 
 # Turn the Unreleased section into the new release section
 DATE=$(date +%Y-%m-%d)
 for f in "${CHANGELOGS[@]}"; do
     echo "📋 Updating $f..."
-    tmp=$(mktemp)
+    tmp=$(mktemp "$(dirname -- "$f")/.$(basename -- "$f").XXXXXX")
+    TEMP_FILES+=("$tmp")
     # ENVIRON, not -v: -v mangles backslash escapes in the summary
     HEADING="## [$VERSION] - $DATE" SUMMARY="$SUMMARY" awk '
         !done && /^## \[Unreleased\]/ {
@@ -107,8 +139,7 @@ for f in "${CHANGELOGS[@]}"; do
         }
         { print }
     ' "$f" > "$tmp"
-    cat "$tmp" > "$f"
-    rm -f "$tmp"
+    mv -- "$tmp" "$f"
 done
 
 # Git operations: stage only the files this script changed
