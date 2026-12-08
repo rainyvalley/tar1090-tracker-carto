@@ -451,7 +451,8 @@ Audit release: stale-data detection, Alpine 3.22, optional direct port, UI and r
 - Documentation: [README.md](README.md)
 - Discussions: [GitHub Discussions](https://github.com/rainyvalley/tar1090-tracker-carto/discussions)
 
-[Unreleased]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.9...HEAD
+[Unreleased]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.10...HEAD
+[1.3.10]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.9...v1.3.10
 [1.3.9]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.8...v1.3.9
 [1.3.8]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.7...v1.3.8
 [1.3.7]: https://github.com/rainyvalley/tar1090-tracker-carto/compare/v1.3.6...v1.3.7
