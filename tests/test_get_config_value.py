@@ -167,4 +167,4 @@ def test_module_config_bounds_an_out_of_range_map_centre(lat, lon):
          'import app; print(app.MAP_CENTER_LAT, app.MAP_CENTER_LON)'],
         cwd=APP_DIR, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert tuple(result.stdout.split()) == ('54.7023', '-3.2765')
+    assert tuple(result.stdout.split()) == ('0.0', '0.0')

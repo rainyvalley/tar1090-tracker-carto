@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.10] - 2026-12-08
+
+### Changed
+- **The map no longer opens on a fixed location.** `map_center_lat` and
+  `map_center_lon` default to `0.0`; set them to the area you want to watch.
+  Standalone runs can keep their settings in `.env` (copy `.env.example`),
+  which `simple-start.sh` now loads.
+
 ## [1.3.9] - 2026-12-06
 
 Bug-hunt hardening across the feed, servers and release tooling

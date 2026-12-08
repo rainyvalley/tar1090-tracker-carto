@@ -22,13 +22,21 @@ while [ -L "$SOURCE" ]; do
 done
 SCRIPT_DIR=$(cd -P "$(dirname -- "$SOURCE")" && pwd)
 
+# Optional local settings, not committed (copy .env.example to .env).
+if [ -f "$SCRIPT_DIR/.env" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$SCRIPT_DIR/.env"
+    set +a
+fi
+
 # Configuration
 TAR1090_HOST=${TAR1090_HOST:-"192.0.2.100"}
 TAR1090_PORT=${TAR1090_PORT:-"8080"}
 UPDATE_INTERVAL=${UPDATE_INTERVAL:-"1"}
 SHOW_HISTORY=${SHOW_HISTORY:-"true"}
-MAP_CENTER_LAT=${MAP_CENTER_LAT:-"54.7023"}
-MAP_CENTER_LON=${MAP_CENTER_LON:-"-3.2765"}
+MAP_CENTER_LAT=${MAP_CENTER_LAT:-"0.0"}
+MAP_CENTER_LON=${MAP_CENTER_LON:-"0.0"}
 MAP_ZOOM=${MAP_ZOOM:-"8"}
 AUTO_CENTER=${AUTO_CENTER:-"false"}
 MAP_PROVIDER=${MAP_PROVIDER:-"carto_dark"}

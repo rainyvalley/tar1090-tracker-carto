@@ -53,8 +53,8 @@ class AircraftTracker {
         } catch (error) {
             console.warn('Using default configuration:', error);
             this.config = {
-                map_center_lat: 54.7023,
-                map_center_lon: -3.2765,
+                map_center_lat: 0.0,
+                map_center_lon: 0.0,
                 map_zoom: 8,
                 update_interval: 1,
                 show_history: true,
@@ -91,7 +91,7 @@ class AircraftTracker {
     // dead (no polling, no markers). The add-on schema bounds these, but a
     // standalone run can supply any value through the environment.
     mapViewFromConfig() {
-        const defaults = { lat: 54.7023, lon: -3.2765, zoom: 8 };
+        const defaults = { lat: 0.0, lon: 0.0, zoom: 8 };
         const number = (value) => (
             value === null || value === undefined || value === '' ? NaN : Number(value)
         );

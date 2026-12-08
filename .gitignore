@@ -19,3 +19,6 @@ certs/
 
 # Local audit reports
 .audit/
+
+# Local standalone settings (copy .env.example)
+.env

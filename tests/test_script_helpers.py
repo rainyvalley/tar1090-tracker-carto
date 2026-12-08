@@ -464,8 +464,8 @@ console.log(JSON.stringify({good, bad, missing}));
         'mapViewFromConfig')
     assert _run(js) == {
         'good': {'lat': 51.5, 'lon': -0.12, 'zoom': 7},
-        'bad': {'lat': 54.7023, 'lon': -3.2765, 'zoom': 8},
-        'missing': {'lat': 54.7023, 'lon': -3.2765, 'zoom': 8},
+        'bad': {'lat': 0.0, 'lon': 0.0, 'zoom': 8},
+        'missing': {'lat': 0.0, 'lon': 0.0, 'zoom': 8},
     }
 
 

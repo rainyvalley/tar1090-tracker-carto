@@ -220,10 +220,10 @@ AUTO_CENTER = get_config_value('AUTO_CENTER', False, bool)
 MAP_PROVIDER = get_config_value('MAP_PROVIDER', 'carto_dark')
 CARTO_API_KEY = get_config_value('CARTO_API_KEY', '')
 MAP_CENTER_LAT = bounded_float(
-    get_config_value('MAP_CENTER_LAT', 54.7023, float), -90, 90, 54.7023,
+    get_config_value('MAP_CENTER_LAT', 0.0, float), -90, 90, 0.0,
     'map_center_lat')
 MAP_CENTER_LON = bounded_float(
-    get_config_value('MAP_CENTER_LON', -3.2765, float), -180, 180, -3.2765,
+    get_config_value('MAP_CENTER_LON', 0.0, float), -180, 180, 0.0,
     'map_center_lon')
 MAP_ZOOM = get_config_value('MAP_ZOOM', 8, int)
 # Listener address and port. The add-on is reached through ingress on 5000;
