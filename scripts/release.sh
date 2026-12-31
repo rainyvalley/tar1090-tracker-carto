@@ -153,8 +153,13 @@ echo "🏷️  Creating git tag..."
 git tag -a "v$VERSION" -m "Release version $VERSION"
 
 echo "⬆️  Pushing to remote..."
-git push origin HEAD:main
-git push origin "v$VERSION"
+# Atomic push: either both main and the tag land, or neither does. On failure
+# remove the local tag so the same version can be released again.
+if ! git push --atomic origin HEAD:main "refs/tags/v$VERSION"; then
+  git tag -d "v$VERSION" >/dev/null 2>&1 || true
+  echo "❌ push failed; removed local tag v$VERSION so the release can be retried" >&2
+  exit 1
+fi
 
 echo "✅ Release $VERSION completed!"
 REPO_URL=$(git remote get-url origin | sed -e 's#^git@github.com:#https://github.com/#' -e 's#\.git$##')

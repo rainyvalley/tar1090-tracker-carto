@@ -302,3 +302,20 @@ def test_tls_start_failure_exits_one_without_plain_http(tmp_path):
     assert 'refusing to fall back to plain HTTP' in output
     assert 'Starting web server (waitress)' not in output
     assert 'Serving plain HTTP' not in output
+
+
+def test_simple_start_redacts_host_credentials(tmp_path):
+    """TAR1090_HOST may carry userinfo; the standalone startup line must not
+    echo the password to stdout/Supervisor logs."""
+    stub_dir = tmp_path / 'bin'
+    stub_dir.mkdir()
+    stub = stub_dir / 'python3'
+    stub.write_text('#!/bin/sh\nexit 0\n')
+    stub.chmod(0o755)
+    env = dict(os.environ)
+    env.update(PATH=f'{stub_dir}{os.pathsep}{env.get("PATH", "")}',
+               TAR1090_HOST='http://user:hunter2@example.test')
+    result = subprocess.run([str(ROOT / 'simple-start.sh')], cwd=ROOT, env=env,
+                            capture_output=True, text=True, check=True)
+    assert 'hunter2' not in result.stdout
+    assert 'Connecting to tar1090 at example.test' in result.stdout

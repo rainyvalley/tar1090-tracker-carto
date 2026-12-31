@@ -84,7 +84,9 @@ else
 fi
 
 echo "Starting Tar1090 Aircraft Tracker..."
-echo "Connecting to tar1090 at ${TAR1090_HOST}:${TAR1090_PORT}"
+# Never echo credentials embedded in TAR1090_HOST (u:p@host).
+LOG_HOST=${TAR1090_HOST##*@}
+echo "Connecting to tar1090 at ${LOG_HOST}:${TAR1090_PORT}"
 echo "Web interface will be at ${SCHEME}://${ADDR}:${WEB_PORT}"
 
 export TAR1090_HOST TAR1090_PORT UPDATE_INTERVAL SHOW_HISTORY

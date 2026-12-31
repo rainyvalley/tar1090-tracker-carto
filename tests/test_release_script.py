@@ -242,3 +242,25 @@ def test_changelog_recent_sections_have_link_definitions():
     """
     for path in CHANGELOGS:
         _check_link_definitions(path)
+
+
+def test_release_push_is_atomic_and_cleans_up_local_tag_on_failure(tmp_path):
+    """A rejected tag push must not leave main advanced on the remote nor a
+    stale local tag blocking a retry."""
+    work = make_repo(tmp_path)
+    remote = tmp_path / 'remote.git'
+    hook = remote / 'hooks' / 'pre-receive'
+    hook.write_text('#!/bin/sh\nwhile read old new ref; do\n'
+                    '  case "$ref" in refs/tags/*) echo "tag push rejected" >&2; exit 1;; esac\n'
+                    'done\nexit 0\n')
+    hook.chmod(0o755)
+    def remote_main_exists():
+        return subprocess.run(['git', 'rev-parse', '--verify', '-q', 'refs/heads/main'],
+                              cwd=remote, capture_output=True).returncode == 0
+
+    assert not remote_main_exists()
+    result = run_release(work, '1.0.1', 'Fix things')
+    assert result.returncode != 0
+    assert not remote_main_exists(), 'main advanced despite the rejected tag'
+    assert 'v1.0.1' not in git(work, 'tag', '--list').stdout
+    assert 'removed local tag' in result.stderr
